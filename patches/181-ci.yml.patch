@@ -1,0 +1,106 @@
+From 06db4beb1ad441934e26072258e50929322df561 Mon Sep 17 00:00:00 2001
+From: boeing-dreamliner <boeing-dreamliner@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 02:56:29 +0000
+Subject: [PATCH] ci(deploy): make Pages deploy job re-run-safe
+
+Re-run of an already-attempted push run used to fail deterministically:
+upload-pages-artifact v4+ never overwrites a same-name artifact, so each
+re-run added another github-pages artifact and deploy-pages then refused
+with "Multiple artifacts named github-pages". Separately, deploy-pages can
+query artifact metadata before GitHub's API is consistent and fail with
+"No artifacts named github-pages were found" (observed twice 2026-11-26,
+once 124ms after upload completed).
+
+- deploy job: add actions:write (list + delete artifacts).
+- Pre-upload: sweep this run's stale github-pages artifacts (best-effort,
+  continue-on-error: true).
+- Post-upload: poll the run's artifacts until exactly one github-pages is
+  visible, bounded 30s / 2s; fail loudly on timeout or count > 1.
+
+Diff limited to .github/workflows/ci.yml.
+
+Refs #181
+---
+ .github/workflows/ci.yml | 54 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index d823f35..7db79f6 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -175,6 +175,7 @@ jobs:
+       contents: read
+       pages: write
+       id-token: write
++      actions: write          # list + delete this run's stale `github-pages` artifacts (#181)
+     environment:
+       name: github-pages
+       url: ${{ steps.deployment.outputs.page_url }}
+@@ -197,11 +198,64 @@ jobs:
+     - name: "🌐 Prepare Runway: Configure GitHub Pages"
+       uses: actions/configure-pages@v6
+ 
++    # Re-run safety (#181), part 1. `upload-pages-artifact` v4+ never overwrites a
++    # same-name artifact, so every re-run of an already-attempted run adds another
++    # `github-pages` artifact and `deploy-pages` then fails deterministically with
++    # "Multiple artifacts named github-pages were unexpectedly found". Sweep this run's
++    # stale ones before uploading. Best-effort self-heal only: a failure here must not
++    # block a first-attempt deploy that had nothing to sweep in the first place.
++    - name: "🧹 Ground Crew: Sweep Stale Pages Artifacts"
++      continue-on-error: true
++      env:
++        GH_TOKEN: ${{ github.token }}
++      run: |
++        ids="$(gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
++          --jq '.artifacts[] | select(.name == "github-pages") | .id')"
++        if [ -z "$ids" ]; then
++          echo "no stale github-pages artifacts on this run"
++          exit 0
++        fi
++        for id in $ids; do
++          echo "deleting stale github-pages artifact $id"
++          gh api --method DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
++        done
++
+     - name: "📦 Upload Aircraft Artifact"
+       uses: actions/upload-pages-artifact@v5
+       with:
+         path: './dist'
+ 
++    # Re-run safety (#181), part 2. `upload-pages-artifact` returns before GitHub's
++    # artifact metadata API is queryable — observed twice on 2026-11-26, once only
++    # 124ms after the upload completed, `deploy-pages` got "No artifacts named
++    # github-pages were found". Wait until exactly one is visible before handing over.
++    # Bounded at 30s / 2s. A count above 1 cannot resolve itself and a timeout means
++    # `deploy-pages` would fail anyway, so both fail loudly here with a clearer message.
++    # Deliberately NOT continue-on-error: a green job with no deploy is worse than a red one.
++    - name: "🛫 Holding Pattern: Wait for Artifact Visibility"
++      env:
++        GH_TOKEN: ${{ github.token }}
++      run: |
++        deadline=$((SECONDS + 30))
++        while :; do
++          count="$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages" \
++            --jq '.artifacts | length')"
++          if [ "$count" = "1" ]; then
++            echo "github-pages artifact visible"
++            exit 0
++          fi
++          if [ "$count" -gt 1 ]; then
++            echo "::error::expected exactly 1 github-pages artifact, found $count"
++            exit 1
++          fi
++          if [ "$SECONDS" -ge "$deadline" ]; then
++            echo "::error::github-pages artifact not visible after 30s (count=$count)"
++            exit 1
++          fi
++          echo "github-pages artifacts visible: $count, waiting"
++          sleep 2
++        done
++
+     - name: "✈️ Deploying to GitHub Pages"
+       id: deployment
+       uses: actions/deploy-pages@v5
+-- 
+2.47.3
+

@@ -1,0 +1,422 @@
+name: "✈️ Flight Deck CI: Test & Deploy"
+
+on:
+  push:
+    branches: [ main ]
+    # Skip CI entirely for commits that only touch markdown. Saves ~6 minutes
+    # of build + E2E per docs-only change. If a commit mixes markdown with
+    # source changes, this filter is bypassed and the full pipeline runs.
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+  pull_request:
+    branches: [ main ]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+
+jobs:
+  unit-tests:
+    name: "🛫 Pre-flight Unit Tests"
+    runs-on: ubuntu-latest
+    steps:
+    - name: "🔄 Flight Plan: Checkout Code"
+      uses: actions/checkout@v6
+
+    - name: "🛫 Pre-flight Checks"
+      run: |
+        echo "ATC Tower to Flight SGR: Pre-flight checks complete. Engines running. Ready for unit tests! ✈️"
+
+    - name: "🔧 Ground Crew: Setup Node.js Environment"
+      uses: actions/setup-node@v6
+      with:
+        node-version: '22'
+        cache: 'npm'
+
+    - name: "⛽ Refueling: Install Dependencies"
+      run: npm ci
+
+    - name: "🛫 Engines at Full Thrust: Run Unit Tests"
+      run: npm run test:run
+
+  e2e-tests-local:
+    name: "🛫 Pre-flight E2E Tests (Local)"
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    # Blocking gate: a UAT that can't fail the build isn't a gate (PR #12 review).
+    steps:
+    - name: "🔄 Flight Plan: Checkout Code"
+      uses: actions/checkout@v6
+
+    - name: "🔧 Ground Crew: Setup Node.js Environment"
+      uses: actions/setup-node@v6
+      with:
+        node-version: '22'
+        cache: 'npm'
+
+    - name: "⛽ Refueling: Install Dependencies"
+      run: npm ci
+
+    - name: "🔎 Get Playwright version"
+      id: pw-version
+      run: echo "VERSION=$(npx playwright --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+    - name: "🛫 Boarding Playwright Browsers"
+      id: cache-playwright
+      uses: actions/cache@v5
+      with:
+        path: ~/.cache/ms-playwright
+        key: ${{ runner.os }}-playwright-${{ steps.pw-version.outputs.VERSION }}
+
+    # ⚠️ NO `npx playwright install-deps` in this job, deliberately — see #59.
+    #
+    # This job runs playwright.local.config.js, whose only project is chromium. Measured on
+    # ubuntu24 (image 20260720.247.2, Playwright 1.59.1): chromium is missing **0 of its 21**
+    # declared system packages on the runner, it launches clean, and this whole E2E suite is
+    # green with no apt stage at all. Evidence: run 30701702518 on branch probe/install-deps-59.
+    #
+    # That deletes the #36 flake class from this job outright rather than budgeting around it,
+    # and takes ~50s off every run — apt ran on EVERY run, cache hit included, because the
+    # Playwright cache below only holds ~/.cache/ms-playwright (browsers), never system libs.
+    #
+    # e2e-tests-production still needs its apt stage: that config also runs mobile-safari
+    # (iPhone 12) on webkit, which IS missing 21 of its 51 packages here and fails to launch
+    # (libgtk-4, libgraphene, gstreamer, libflite …). Do not copy this deletion over there.
+    #
+    # ⚠️ On the retry wrapper below, the budget is the real protection, NOT max_attempts. When a
+    # nick-fields/retry timeout fires it walks the process tree and calls process.kill on a
+    # process it does not own, throwing `Error: kill EPERM`. That exception escapes the action,
+    # so the job hard-fails on attempt 1 and the configured retries never happen — the wrapper
+    # that exists to absorb the flake is what turns it into a red build, with the test step
+    # reported as *skipped* rather than failed. Still unfixed upstream in v4, the version pinned
+    # below: nick-fields/retry#124 (EPERM on timeout) and #114 (whole run fails without another
+    # attempt) are both open; re-checked 2026-08-01. Keep this budget generous, not tight.
+    - name: "🛫 Deploying Browser Engines"
+      # Browser download only. Runs UNCONDITIONALLY — deliberately NOT gated on the cache hit (#92).
+      #
+      # ⚠️ NOT because a failed run can persist a partial cache. It cannot: actions/cache declares
+      # `post-if: success()`, verified on every release from v1 through the v5 pinned above, so a run
+      # that dies partway through this step saves nothing at all. (v4.0.0 briefly allowed
+      # `success() || inputs.save-always`; that input is deprecated as "does not work as intended".)
+      # #92 was filed on the save-on-failure theory and that theory is wrong — do not reinstate the
+      # guard by re-deriving it, and do not repeat the claim.
+      #
+      # The reason that survives is #81's class of defect, which a *green* run is enough to cause.
+      # This job and e2e-tests-production share one key with no engine-set component, so a payload
+      # that is complete but scoped to the wrong browser set restores as a hit. Gated on that hit,
+      # the job fails on a missing binary; unconditional, it repairs itself. That is benign today
+      # only because both jobs run the identical bare `npx playwright install` and therefore write
+      # byte-identical payloads — so this is defence in depth against that ceasing to be true, not
+      # a fix for a live bug.
+      #
+      # Costs ~nothing: `playwright install` consults the browser registry and downloads only what
+      # is absent, so against a complete warm cache it is a no-op.
+      uses: nick-fields/retry@v4
+      with:
+        timeout_minutes: 10
+        max_attempts: 3
+        retry_wait_seconds: 15
+        command: npx playwright install
+
+    - name: "✈️ Execute Local E2E Flight Plan"
+      id: e2e
+      run: npm run test:e2e:local
+      env:
+        CI: true
+
+    - name: "📥 Upload Local Flight Logs"
+      uses: actions/upload-artifact@v7
+      # Scoped to the test step, not the job. `failure()` alone is job-scoped,
+      # so a job that dies before Playwright ever runs — `playwright install`
+      # exhausting its retries (#59) — would trip the `error` guard below and
+      # report "No files were found", which reads like a reporter regression
+      # sitting above the real cause.
+      if: failure() && steps.e2e.conclusion == 'failure'
+      with:
+        name: playwright-report-local
+        path: playwright-report/
+        # Default is `warn`, which uploaded nothing and still reported success
+        # for months (#54): playwright-report/ only exists when the html
+        # reporter is configured, and it was not. `error` makes that drift fail
+        # loudly instead of silently. Given the `if:` above, this only runs when
+        # the E2E step itself failed, so erroring here costs no signal.
+        if-no-files-found: error
+        retention-days: 7
+
+  build-check:
+    name: "✈️ Pre-flight Build Check (PR only)"
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    if: github.event_name == 'pull_request'   # main 上 deploy job 已含 build，不重複
+    steps:
+    - name: "🔄 Flight Plan: Checkout Code"
+      uses: actions/checkout@v6
+    - name: "🔧 Ground Crew: Setup Node.js Environment"
+      uses: actions/setup-node@v6
+      with:
+        node-version: '22'
+        cache: 'npm'
+    - name: "⛽ Refueling: Install Dependencies"
+      run: npm ci
+    - name: "🚀 Build Aircraft Systems (verify compile before merge)"
+      run: npm run build
+
+  deploy:
+    name: "🛬 Landing & Deployment"
+    # Pages 一次只能一個部署 → 序列化避免 deployment_queued timeout + 重複 artifact 撞名
+    # （job-level，不擋 PR 測試 job）。cancel-in-progress=false：不砍進行中的部署。
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    needs: [unit-tests]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+      actions: write          # list + delete this run's stale `github-pages` artifacts (#181)
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+    - name: "🔄 Flight Plan: Checkout Code"
+      uses: actions/checkout@v6
+
+    - name: "🔧 Ground Crew: Setup Node.js Environment"
+      uses: actions/setup-node@v6
+      with:
+        node-version: '22'
+        cache: 'npm'
+
+    - name: "⛽ Refueling: Install Dependencies"
+      run: npm ci
+
+    - name: "🚀 Build Aircraft Systems"
+      run: npm run build
+
+    - name: "🌐 Prepare Runway: Configure GitHub Pages"
+      uses: actions/configure-pages@v6
+
+    # Re-run safety (#181), part 1. `upload-pages-artifact` v4+ never overwrites a
+    # same-name artifact, so every re-run of an already-attempted run adds another
+    # `github-pages` artifact and `deploy-pages` then fails deterministically with
+    # "Multiple artifacts named github-pages were unexpectedly found". Sweep this run's
+    # stale ones before uploading. Best-effort self-heal only: a failure here must not
+    # block a first-attempt deploy that had nothing to sweep in the first place.
+    - name: "🧹 Ground Crew: Sweep Stale Pages Artifacts"
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        ids="$(gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+          --jq '.artifacts[] | select(.name == "github-pages") | .id')"
+        if [ -z "$ids" ]; then
+          echo "no stale github-pages artifacts on this run"
+          exit 0
+        fi
+        for id in $ids; do
+          echo "deleting stale github-pages artifact $id"
+          gh api --method DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+        done
+
+    - name: "📦 Upload Aircraft Artifact"
+      uses: actions/upload-pages-artifact@v5
+      with:
+        path: './dist'
+
+    # Re-run safety (#181), part 2. `upload-pages-artifact` returns before GitHub's
+    # artifact metadata API is queryable — observed twice on 2026-11-26, once only
+    # 124ms after the upload completed, `deploy-pages` got "No artifacts named
+    # github-pages were found". Wait until exactly one is visible before handing over.
+    # Bounded at 30s / 2s. A count above 1 cannot resolve itself and a timeout means
+    # `deploy-pages` would fail anyway, so both fail loudly here with a clearer message.
+    # Deliberately NOT continue-on-error: a green job with no deploy is worse than a red one.
+    - name: "🛫 Holding Pattern: Wait for Artifact Visibility"
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        deadline=$((SECONDS + 30))
+        while :; do
+          count="$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages" \
+            --jq '.artifacts | length')"
+          if [ "$count" = "1" ]; then
+            echo "github-pages artifact visible"
+            exit 0
+          fi
+          if [ "$count" -gt 1 ]; then
+            echo "::error::expected exactly 1 github-pages artifact, found $count"
+            exit 1
+          fi
+          if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "::error::github-pages artifact not visible after 30s (count=$count)"
+            exit 1
+          fi
+          echo "github-pages artifacts visible: $count, waiting"
+          sleep 2
+        done
+
+    - name: "✈️ Deploying to GitHub Pages"
+      id: deployment
+      uses: actions/deploy-pages@v5
+
+  e2e-tests-production:
+    name: "🛬 Post-landing E2E Tests (Production)"
+    runs-on: ubuntu-latest
+    needs: deploy
+    # Also run on PRs so changes to this suite (prod config / specs) are verified
+    # pre-merge, not only post-merge. The prod config mocks the API via page.route and
+    # points baseURL at the already-deployed live site, so it needs no fresh deploy — a
+    # PR run exercises the current deployment. !cancelled() lets it run when the push-only
+    # `deploy` dep is skipped on PRs. Caveat: a PR run tests the *current* deployment, so
+    # it verifies test-harness changes; app-code regressions are gated by e2e-tests-local.
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.event_name == 'push')) }}
+    permissions:
+      contents: read           # checkout (PR reporting moved to flight-deck-report, #156)
+    steps:
+    - name: "🔄 Flight Plan: Checkout Code"
+      uses: actions/checkout@v6
+
+    - name: "🔧 Ground Crew: Setup Node.js Environment"
+      uses: actions/setup-node@v6
+      with:
+        node-version: '22'
+        cache: 'npm'
+
+    - name: "⛽ Refueling: Install Dependencies"
+      run: npm ci
+
+    - name: "🔎 Get Playwright version"
+      id: pw-version
+      run: echo "VERSION=$(npx playwright --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+    - name: "🛫 Boarding Playwright Browsers"
+      id: cache-playwright
+      uses: actions/cache@v5
+      with:
+        path: ~/.cache/ms-playwright
+        key: ${{ runner.os }}-playwright-${{ steps.pw-version.outputs.VERSION }}
+
+    # Split out of the single "Deploying Browser Engines" step (#36). The apt stage and the
+    # browser download have very different cost profiles and used to share one 5-minute budget
+    # sized for the fast path; each now gets its own.
+    #
+    # ⚠️ The budget is the real protection here, NOT max_attempts. When a nick-fields/retry
+    # timeout fires it walks the process tree and calls process.kill on a process it does not
+    # own, throwing `Error: kill EPERM`. That exception escapes the action, so the job hard-fails
+    # on attempt 1 and the configured retries never happen — the wrapper that exists to absorb
+    # the flake is what turns it into a red build, with the test step reported as *skipped*
+    # rather than failed. Still unfixed upstream in v4, the version pinned below:
+    # nick-fields/retry#124 (EPERM on timeout) and #114 (whole run fails without another
+    # attempt) are both open; re-checked 2026-08-01. v4.0.0 is a node24 runtime bump and
+    # nothing else, so it buys no reliability here. Keep these budgets generous, not tight.
+    - name: "🔧 Ground Crew: Browser System Deps (apt)"
+      # Runs on EVERY run, cache hit or not: the Playwright cache above only holds
+      # ~/.cache/ms-playwright (the browsers), never system libraries. This is the step that
+      # actually blew the old budget — on a slow-mirror day it is ~114 MB / 181 packages from
+      # azure.archive.ubuntu.com, and one observed run was still at package 20 of 181 when the
+      # 5 minutes ran out.
+      uses: nick-fields/retry@v4
+      with:
+        timeout_minutes: 15
+        max_attempts: 3
+        retry_wait_seconds: 15
+        command: npx playwright install-deps
+
+    - name: "🛫 Deploying Browser Engines"
+      # Browser download only (system deps handled above). Runs UNCONDITIONALLY — deliberately NOT
+      # gated on the cache hit; the full reasoning is on the same-named step in e2e-tests-local (#92).
+      # Short version: this job shares a key with that one and the key encodes no engine set, so a
+      # complete-but-wrong-set payload would restore as a hit and, if gated, leave this job failing
+      # on a missing binary — with the apt stage above green immediately in front of it, disguising
+      # the cause. Unconditional, it repairs itself. (NOT a save-on-failure argument; actions/cache
+      # is `post-if: success()` and never persists a partial cache — see the other job's note.)
+      #
+      # This job is the one that would actually be starved, because its config runs mobile-safari on
+      # webkit while e2e-tests-local is chromium-only.
+      #
+      # It still keeps its own budget rather than sharing the apt stage's: the two have very
+      # different cost profiles, which is what #36 split them for. That rationale never depended on
+      # this step being skippable.
+      uses: nick-fields/retry@v4
+      with:
+        timeout_minutes: 10
+        max_attempts: 3
+        retry_wait_seconds: 15
+        command: npx playwright install
+
+    - name: "🛫 Holding Pattern: Waiting for Deployment"
+      if: github.event_name == 'push'   # only a fresh deploy needs propagation time; PR runs test the live site as-is
+      run: sleep 30
+
+    - name: "✈️ Execute Production E2E Flight Plan"
+      id: e2e
+      run: npm run test:e2e:prod
+      env:
+        CI: true
+
+    - name: "📥 Upload Production Flight Logs"
+      uses: actions/upload-artifact@v7
+      # Scoped to the test step, not the job — same reasoning as the local job
+      # above. `failure()` alone is job-scoped, so a job that dies before
+      # Playwright ever runs (the `playwright install` retry class, #59) would
+      # trip the `error` guard below and report "No files were found", which
+      # reads like a reporter regression sitting on top of the real cause.
+      if: failure() && steps.e2e.conclusion == 'failure'
+      with:
+        name: playwright-report-production
+        path: playwright-report/
+        # Default is `warn`. This step has been green-with-nothing for the whole
+        # life of the job (#74): playwright-report/ only exists when the html
+        # reporter is configured, and playwright.prod.config.js had none until
+        # #76. `error` makes the next such drift fail loudly instead of silently.
+        if-no-files-found: error
+        retention-days: 7
+
+  flight-deck-report:
+    name: "📝 Flight Deck Report (aggregated)"
+    runs-on: ubuntu-latest
+    # Issue #156 — the report used to live inside e2e-tests-production and
+    # printed a hardcoded ✅ (its try block contained nothing that could
+    # throw), so a red E2E leg could hide behind a green report: on run
+    # 34763513744 the local leg failed and the PR comment still said
+    # "✅ Production E2E flight completed". The report now aggregates both
+    # E2E legs' real conclusions and FAILS unless both are 'success', so
+    # the last green word can no longer come from a leg that isn't the
+    # gate. !cancelled() keeps it running (and reporting red) precisely
+    # when a leg failed — the default needs-gate would skip it then.
+    needs: [e2e-tests-local, e2e-tests-production]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      pull-requests: write   # posts the aggregated report to the PR
+    steps:
+    - name: "📝 Flight Deck Report: Comment PR with Aggregated E2E Results"
+      uses: actions/github-script@v9
+      with:
+        script: |
+          const localResult = '${{ needs.e2e-tests-local.result }}';
+          const prodResult = '${{ needs.e2e-tests-production.result }}';
+
+          const mark = (r) => r === 'success' ? '✅' : (r === 'skipped' || r === 'cancelled') ? '⏭️' : '❌';
+
+          let comment = '## ✈️ Flight Deck Test Report\n\n';
+          comment += '| Leg | Conclusion |\n|---|---|\n';
+          comment += '| 🛫 Pre-flight E2E Tests (Local) | ' + mark(localResult) + ' ' + localResult + ' |\n';
+          comment += '| 🛬 Post-landing E2E Tests (Production) | ' + mark(prodResult) + ' ' + prodResult + ' |\n\n';
+          comment += '📊 Check the [flight log report](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details\n';
+
+          // 📡 Dispatching the flight report to the PR — before failing, so
+          // the comment lands even (especially) on a red run.
+          await github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: comment
+          });
+
+          // #156 — the report is the honest last word: any leg that did not
+          // pass turns the report red. A skipped gate is not a pass.
+          if (localResult !== 'success' || prodResult !== 'success') {
+            core.setFailed('E2E leg did not pass — local=' + localResult + ', production=' + prodResult);
+          }
