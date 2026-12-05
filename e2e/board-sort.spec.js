@@ -256,6 +256,11 @@ test.describe('Arrivals board — ATA column + sortable headers (issue #182)', (
 
     const departures = page.locator('#search-results table.search-table.board-departures')
     await expect(departures.locator('thead th')).toHaveText(['Flight Number', 'Destination', 'Terminal', 'Gate', 'Return Gate'])
-    await expect(departures.locator('tbody tr td:nth-child(3)')).toHaveText(['T1', 'T1'])
+    // Departures search applies the #160 now-cutoff with no −40 min slack
+    // (11:00 at the frozen clock), so BR113 — already departed at 10:24 — is
+    // hidden there; CI100 (11:00) stays and keeps its Terminal column.
+    await expect(departures.locator('tbody tr')).toHaveCount(1)
+    await expect(departures.locator('tbody tr td:first-child')).toHaveText(['CI100'])
+    await expect(departures.locator('tbody tr td:nth-child(3)')).toHaveText(['T1'])
   })
 })
