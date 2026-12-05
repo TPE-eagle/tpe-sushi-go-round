@@ -403,37 +403,40 @@ test.describe('Arrivals time header is translated (issue #182 §4, owner 02:51Z)
     await page.clock.setFixedTime(fixedAtUtc8(11, 0))
   })
 
-  test('zh 抵達 and ja 到着 on the board and in the arrivals search table; the short (mobile) variant is the same word', async ({ page }) => {
+  test('zh 抵達 on the board and in the arrivals search table (plain th, same word)', async ({ page }) => {
+    test.slow() // a language switch (fetch cycle) plus the lazy departures search store fetch
     await gotoBoard(page)
     const lastHeader = board(page).locator('thead th').last()
     await expect(lastHeader).toHaveText(ARRIVAL_HEADER)
 
-    // zh — board, then the search table (plain th, same word).
     await page.click('[data-lang="zh"]')
     await page.waitForSelector('[data-lang="zh"].active', { timeout: 8000 })
     await expect(lastHeader).toHaveText('抵達')
     await expect(board(page).locator('thead th button[data-sort-key="time"]')).toHaveText('抵達')
+    await expect(page.locator('#output')).not.toContainText(/\bATA\b/)
+
     await page.click('#search-toggle')
     await page.waitForSelector('#search-bar:not([hidden])', { timeout: 8000 })
     await page.fill('#search-input', '113')
     await page.waitForSelector('#search-results table.search-table.board-arrivals', { timeout: 8000 })
     await expect(page.locator('#search-results table.search-table.board-arrivals thead th').last()).toHaveText('抵達')
+    await expect(page.locator('#search-results th button')).toHaveCount(0)
     await expect(page.locator('#search-results')).not.toContainText(/\bATA\b/)
+  })
 
-    // ja at ≤768px — the short variant (ArrivalTimeShort) is the same word. The
-    // header is chosen at render time, so a reload (the lang cookie persists)
-    // is what picks the short label up.
+  test('ja 到着 at <=768px uses the short variant, which is the same word (Flight switches to its short form alongside)', async ({ page }) => {
+    // Header variant is chosen at render time by isSmallScreen(); the language
+    // switch re-renders the board, so no reload is needed.
+    await page.setViewportSize({ width: 375, height: 800 })
+    await gotoBoard(page)
+    await expect(board(page).locator('thead th').last()).toHaveText(ARRIVAL_HEADER)
+    await expect(board(page).locator('thead th').first()).toHaveText('Flt. No▲')
+
     await page.click('[data-lang="jp"]')
     await page.waitForSelector('[data-lang="jp"].active', { timeout: 8000 })
-    await expect(lastHeader).toHaveText('到着')
-    await page.setViewportSize({ width: 375, height: 800 })
-    await page.reload()
-    await page.waitForSelector('#output table tbody tr', { timeout: 15000 })
+    await expect(board(page).locator('thead th').first()).toHaveText('番号▲') // FlightNumberShort — the short variant is in play
     await expect(board(page).locator('thead th').last()).toHaveText('到着')
     await expect(board(page).locator('thead th button[data-sort-key="time"]')).toHaveText('到着')
-    // The Flight header DID switch to its short form (番号 vs フライト番号) — proves
-    // the ≤768px variant is in play, so 到着 here is ArrivalTimeShort.
-    await expect(board(page).locator('thead th').first()).toHaveText('番号▲')
     await expect(page.locator('#output')).not.toContainText(/\bATA\b/)
   })
 })
