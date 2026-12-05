@@ -231,7 +231,9 @@ test.describe('Arrivals board — ATA column + sortable headers (issue #182)', (
     await expect(board(page).locator('thead th:nth-child(3) button')).toHaveCount(0)
     await expect(board(page).locator('thead th:nth-child(5) button')).toHaveCount(0)
     await expect(page.locator('#output')).not.toContainText(/\bATA\b/)
-    await expect(page.locator('#output')).not.toContainText(ARRIVAL_HEADER)
+    // Scoped to the header row: a caption elsewhere in #output may legitimately
+    // contain the word "Arrival(s)".
+    await expect(board(page).locator('thead')).not.toContainText(ARRIVAL_HEADER)
     const rows = board(page).locator('tbody tr')
     await expect(rows.nth(0).locator('td')).toHaveText(['BR113', 'Tokyo', 'T1', 'C1', ''])
     await expect(rows.nth(1).locator('td')).toHaveText(['BR200', 'Osaka', 'T2', 'C2', ''])
@@ -306,7 +308,8 @@ const GATE_INGEST = ['BR100', 'BR200', 'BR300', 'CI100', 'CI200', 'JX100', 'JX20
 const GATE_ASC = ['JX100', 'CI200', 'BR200', 'BR300', 'BR100', 'CI100', 'JX200', 'JX300']
 const GATE_DESC = ['CI100', 'BR100', 'BR300', 'BR200', 'CI200', 'JX100', 'JX200', 'JX300']
 
-const gateCells = (page) => board(page).locator('tbody tr td:nth-child(3)') // Gate is column 3 on arrivals, 4 on departures
+// Arrivals: Gate is column 3 (departures keeps it in column 4 — see gatesD).
+const gateCells = (page) => board(page).locator('tbody tr td:nth-child(3)')
 
 test.describe('Board gate sort — both boards (issue #182, owner addition 02:15Z)', () => {
   test.use({ locale: 'en-US' })
