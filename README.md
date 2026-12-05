@@ -29,6 +29,7 @@ A mobile-first web app for Taoyuan International Airport flight information. Bui
 
 - Real-time arrival / departure data from the Taoyuan Airport API
 - **Display window** — 2 hours around the current time by default, extendable to +4 / +6 / +8h from the drawer; persisted, filtered client-side
+- **Arrivals board** — `Flight / Origin / Gate / Carousel / ATA`: ATA is the revised time (`RTime`, else `OTime`) as `HH:MM`. Tap the Flight or ATA header to sort (direction toggles); the choice is remembered per board. Departures keep `Flight / Destination / Terminal / Gate / Return Gate` with a sortable Flight header
 - **Quick-dial search** — tap 🔍, type a flight number's digits, and the board shows that flight's gate / carousel for any flight today (window not applied)
 - Airlines: BR (EVA Air + B7 UNI Air), CI (China Airlines + AE Mandarin), JX (STARLUX)
 - **Aircraft family filter** — pilots pin an airline then narrow to A321 / A330 / A350 / B777 / B787 etc. (family level, dynamic per airline). The pin sticks across sessions; it is only cleared when the pilot clears it themselves (or switches airline).
@@ -70,10 +71,11 @@ flowchart LR
     C --> D[Keep BR/CI/JX groups, drop cancelled]
     D --> E[filterFlightsByTime]
     E --> F[Apply airline + plane type pins]
-    F --> G[displayFlights]
+    F --> G[displayFlights — board sort on a copy: flight / ATA, cookie-persisted]
 ```
 
 - The API always receives `OTimeOpen: null, OTimeClose: null`; the 2-hour window is applied client-side.
+- Step C is the ingest order and the board's default (`flight asc`); the display-only sort in `displayFlights` (issue #182) never reorders `flightData` itself — it sorts a copy, today's rows and the chip-marked tomorrow rows together under the ATA sort.
 - Stale-while-revalidate: the cached board paints immediately when the entry is ≤ 30 min old (any connection), then the API revalidates in the background behind an "updating" note. Older entries are served only offline. Max 5 entries; disabled on localhost (except `?e2e-swr=1`). A failed or timed-out (15s) refresh keeps the cached board with a "data from N min ago" label instead of an error.
 - Service Worker precaches the app shell only (HTML / JS / CSS / icons / webmanifest); the airport API and other external origins pass through to the network.
 
@@ -114,6 +116,7 @@ All times are UTC+8.
 | Airline filter (`ACode`) | Cookie | 400 days (sliding, renewed each load) |
 | Aircraft family (`PlaneType`) | Cookie | 400 days (sliding, renewed each load) |
 | Theme (`theme`) | Cookie | 400 days (sliding, renewed each load) |
+| Board sort (`Sort`) — `A=time-desc;D=flight-asc`, one string for both boards; default `flight asc` | Cookie | 400 days (sliding, renewed on change) |
 | Language | Detected from `navigator.language` | Not persisted |
 | Flight data (SWR cache / offline fallback) | `localStorage` | Painted fresh ≤ 30 min, offline any age |
 
@@ -132,11 +135,13 @@ npm run test:e2e:prod     # Production E2E (live site, multi-browser)
 | `swr.test.js` | SWR age gate (30-min boundary, offline contract, forceRefresh) |
 | `etag-integration.test.js` | ETag / 304 conditional requests |
 | `planetype.test.js` | Family extraction, TBD handling, type filter |
+| `boardSort.test.js` | Arrivals ATA effective-time helper, board sort comparator, `Sort` cookie codec (issue #182) |
 | `api-integration.spec.js` | API parameters, display, mode switching |
 | `language-detection.spec.js` | Three languages, browser detection |
 | `user-interaction.spec.js` | Airline filter, theme, cookies, responsive |
 | `plane-type.spec.js` | Plane type row, dynamic list, pin / clear, pin survives mode toggle and cold load, orphan cookie cleanup |
 | `crossmidnight-board.spec.js` | Cross-midnight board: tomorrow chip rows after today, date-labelled window end, toggle fast path (issue #145) |
+| `board-sort.spec.js` | Arrivals ATA column + sortable headers end to end: RTime/OTime cells, toggles, reload persistence, corrupt-cookie fallback, departures unchanged, search table plain header (issue #182) |
 | `offline.spec.js` | Offline banner visibility on `offline` / `online` events |
 | `production.spec.js` | Live site smoke tests |
 

@@ -73,8 +73,12 @@ test.describe('API Integration Tests', () => {
                          tableContent.includes('多倫多') || tableContent.includes('東京') || tableContent.includes('洛杉磯')
       expect(hasCityData).toBeTruthy()
       
-      // Check terminal information is displayed
-      expect(tableContent.includes('T1') || tableContent.includes('T2')).toBeTruthy()
+      // Issue #182 — the arrivals board dropped Terminal for the ATA column
+      // (RTime as HH:MM; the mock's revised times are 12:10–12:50). Terminal
+      // is departures-only now — covered by e2e/board-sort.spec.js.
+      expect(tableContent.includes('ATA')).toBeTruthy()
+      expect(tableContent.match(/\b1[23]:[0-5][0-9]\b/)).not.toBeNull()
+      expect(tableContent.match(/\bT[12]\b/)).toBeNull()
       
       // Special verification for BR35 display (regression test)
       await expect(page.locator('table')).toContainText('BR35')
