@@ -76,7 +76,10 @@ test.describe('Cross-midnight board (issue #145)', () => {
     await expect(rows.nth(3)).toContainText('CI801')
     await expect(rows.nth(3)).toContainText('明日')
     // Missing carousel (StopCode) renders BLANK, never the string "undefined".
-    await expect(rows.nth(2).locator('td').last()).toHaveText('')
+    // Carousel is column 4 since issue #182 (ATA is the arrivals board's last
+    // column; the row's 03:00 OTime shows there).
+    await expect(rows.nth(2).locator('td').nth(3)).toHaveText('')
+    await expect(rows.nth(2).locator('td').last()).toHaveText('03:00')
     // Feedback — the chip sits INLINE beside the flight number (same text
     // line): a block chip would drop below it and double the row height.
     const chipBox = await rows.nth(2).locator('.status-chip').boundingBox()

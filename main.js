@@ -9,6 +9,13 @@ import 'bootstrap/js/dist/offcanvas'
 // src/test/swr.test.js).
 import { SWR_MAX_AGE_MS, API_FETCH_TIMEOUT_MS, shouldPaintFromCache, cacheAgeMinutes } from './src/utils/swr.js'
 
+// Issue #182 — board sort: the effective-time helper behind the arrivals ATA
+// column, the comparator the sortable headers drive, and the Sort cookie
+// codec (unit-tested in src/test/boardSort.test.js). The ATA cell and the
+// sort both read effectiveTime() — never one source for display and another
+// for ordering.
+import { defaultSortState, effectiveTime, formatHHMM, sortBoardRows, nextSortState, parseSortCookie, serializeSortCookie } from './src/utils/boardSort.js'
+
 // Constants
 const API_URL = 'https://www.taoyuan-airport.com/api/api/flight/a_flight';
 const AIRLINE_CODES = ['BR', 'CI', 'JX'];
@@ -46,6 +53,10 @@ const THEME_COOKIE_NAME = 'theme';
 // the visibilitychange auto-reload, like every other setting.
 const FORWARD_HOURS_COOKIE_NAME = 'ForwardHours';
 const LANGUAGE_COOKIE_NAME = 'lang';
+// Issue #182 — the board's sort choice per flight mode, one string for both
+// ("A=time-desc;D=flight-asc"), same contract as ForwardHours: 400 days,
+// written through setCookie (encoded), renewed on every load by renewPins().
+const SORT_COOKIE_NAME = 'Sort';
 const LIGHT_THEME_COLOR = '#ffffff';
 const DARK_THEME_COLOR = '#212529';
 
@@ -88,6 +99,14 @@ let currentFlightMode = 'A'; // 'A' for Arrival, 'D' for Departure
 // mode/language switches and pull-to-refresh, like the plane type pin's
 // in-session behaviour.
 let currentForwardHours = 2;
+// Issue #182 — board sort per flight mode, { key: 'flight' | 'gate' | 'time',
+// dir: 'asc' | 'desc' }; arrivals and departures remember their own. Default
+// (no cookie / bad cookie) is flight asc = today's ingest order, so the board
+// is byte-identical to the pre-#182 one until a header is clicked.
+// Departures has no time column, so 'flight' and 'gate' are reachable there
+// (the cookie parser rejects D=time-* back to the default). Restored once in
+// initApp(); the board only — the search tables keep their relevance order.
+let sortState = defaultSortState();
 // Issue #88 — airline-supported, pre-time-filter copy of the last fetched
 // day payload. filterFlightsByTime() narrows `flightData` to the window at
 // fetch time; cycling the window re-runs that pure filter on this copy
@@ -246,7 +265,11 @@ const translations = {
             "Carousel": "行李轉盤",
             "CarouselShort": "轉盤",
             "ReturnGate": "回程登機門",
-            "ReturnGateShort": "回程門"
+            "ReturnGateShort": "回程門",
+            // Issue #182 — arrivals' last column: the effective arrival time (RTime, else OTime).
+            // The header is translated (owner, 02:51Z); "ATA" is only the issue's name for the column.
+            "ArrivalTime": "抵達",
+            "ArrivalTimeShort": "抵達"
         },
         "search": {
             "open": "搜尋航班",
@@ -371,7 +394,9 @@ const translations = {
             "Carousel": "Carousel",
             "CarouselShort": "Carousel",
             "ReturnGate": "Return Gate",
-            "ReturnGateShort": "Return"
+            "ReturnGateShort": "Return",
+            "ArrivalTime": "Arrival",
+            "ArrivalTimeShort": "Arrival"
         },
         "search": {
             "open": "Search flights",
@@ -496,7 +521,9 @@ const translations = {
             "Carousel": "荷物回転台",
             "CarouselShort": "回転台",
             "ReturnGate": "復路ゲート",
-            "ReturnGateShort": "復路"
+            "ReturnGateShort": "復路",
+            "ArrivalTime": "到着",
+            "ArrivalTimeShort": "到着"
         },
         "search": {
             "open": "フライト検索",
@@ -2762,8 +2789,11 @@ function renderSearchResults() {
 }
 
 // One table per direction, mirroring displayFlights' column set exactly so
-// the nth-child styling and the crew's muscle memory both carry over:
-//   A: flight, origin, terminal, Gate, Carousel
+// the nth-child styling and the crew's muscle memory both carry over
+// (issue #182 — arrivals dropped Terminal and gained the translated arrival
+// time label last; departures unchanged). The search table shares the board's
+// header TEXT but none of its controls — every th here is plain text:
+//   A: flight, origin, Gate, Carousel, Arrival
 //   D: flight, destination, terminal, Gate, ReturnGate
 function buildSearchTable(rows, direction, isSmall, tomorrowStr = null) {
     const t = translations[currentLanguage];
@@ -2772,8 +2802,13 @@ function buildSearchTable(rows, direction, isSmall, tomorrowStr = null) {
     const cityHeader = direction === 'A'
         ? (isSmall ? headers["DepartureShort"] : headers["Departure"])
         : (isSmall ? headers["DestinationShort"] : headers["Destination"]);
+    // Departures-only (issue #182): arrivals no longer render a terminal cell.
     const terminalHeader = isSmall ? headers["TerminalShort"] : headers["Terminal"];
     const returnGateHeader = isSmall ? headers["ReturnGateShort"] : headers["ReturnGate"];
+    // Arrivals-only, PLAIN TEXT — not a button, no aria-sort, no indicator:
+    // the search table keeps its exact-first relevance order and must never
+    // read as sortable (issue #182).
+    const arrivalTimeHeader = isSmall ? headers["ArrivalTimeShort"] : headers["ArrivalTime"];
     const heading = direction === 'A' ? t.search.headingArrivals : t.search.headingDepartures;
     // thead tint follows the pin, same as the board. Allowlist against the
     // supported codes (issue #130 review F4): currentACode is cookie- and
@@ -2792,15 +2827,16 @@ function buildSearchTable(rows, direction, isSmall, tomorrowStr = null) {
     const returnPoolTomorrow = (nextDayByState.A ?? []).filter(flight => !isCancelledFlight(flight));
 
     let table = `
-    <table class="table table-sm table-striped table-borderless search-table">
+    <table class="table table-sm table-striped table-borderless search-table ${direction === 'A' ? 'board-arrivals' : 'board-departures'}">
         <caption class="caption-top">${escapeHtml(heading)}</caption>
         <thead class="${theadClass}">
             <tr>
                 <th>${flightNumberHeader}</th>
                 <th ${isSmall ? 'class="text-center"' : ''}>${cityHeader}</th>
-                <th class="text-center">${terminalHeader}</th>
+                ${direction === 'A' ? '' : `<th class="text-center">${terminalHeader}</th>`}
                 <th class="text-center">${headers["Gate"]}</th>
                 ${direction === 'A' ? `<th class="text-center">${headers["Carousel"]}</th>` : `<th class="text-center">${returnGateHeader}</th>`}
+                ${direction === 'A' ? `<th class="text-center">${arrivalTimeHeader}</th>` : ''}
             </tr>
         </thead>
         <tbody>`;
@@ -2816,6 +2852,9 @@ function buildSearchTable(rows, direction, isSmall, tomorrowStr = null) {
         const tba = `<span class="gate-tba">${escapeHtml(t.search.gateTba)}</span>`;
         const gateCell = cancelled ? '' : (flight.Gate ? escapeHtml(flight.Gate) : tba);
         const carouselCell = cancelled ? '' : (flight.StopCode ? escapeHtml(flight.StopCode) : tba);
+        // Issue #182 — same helper as the board's ATA cell (RTime, else OTime;
+        // HH:MM). Blank on a cancelled row like the gate / carousel cells.
+        const ataCell = cancelled ? '' : escapeHtml(formatHHMM(effectiveTime(flight).time));
         // Issue #142 — next-day rows carry the "tomorrow" chip (a cancelled
         // tomorrow row carries both: state and day are orthogonal).
         const isTomorrowRow = tomorrowStr !== null && flight.ODate === tomorrowStr;
@@ -2829,9 +2868,10 @@ function buildSearchTable(rows, direction, isSmall, tomorrowStr = null) {
             <tr class="${cancelled ? 'row-cancelled' : ''}">
                 <td>${logoImg}${escapeHtml(displayFlightNo)}${chip}</td>
                 <td ${isSmall ? 'class="text-center"' : ''}>${escapeHtml(cityDisplay)}</td>
-                <td class="text-center">${escapeHtml(terminalDisplay)}</td>
+                ${direction === 'A' ? '' : `<td class="text-center">${escapeHtml(terminalDisplay)}</td>`}
                 <td class="text-center">${gateCell}</td>
                 ${direction === 'A' ? `<td class="text-center">${carouselCell}</td>` : `<td class="text-center">${returnCell}</td>`}
+                ${direction === 'A' ? `<td class="text-center">${ataCell}</td>` : ''}
             </tr>`;
     });
 
@@ -2943,6 +2983,12 @@ function displayFlights(flights, ACode) {
     updateAirlineLinks();
 
     const isSmall = isSmallScreen();
+    // Issue #182 — the two column sets. Arrivals: Flight / Origin / Gate /
+    // Carousel / ATA (Terminal dropped). Departures: unchanged — Flight /
+    // Destination / Terminal / Gate / Return Gate. The mode class carries
+    // the column-position styling in style.scss (arrivals' gate sits in
+    // column 3, departures' in 4).
+    const isArrivals = currentFlightMode === 'A';
     const headers = translations[currentLanguage]["tableHeaders"];
     const flightNumberHeader = isSmall ? headers["FlightNumberShort"] : headers["FlightNumber"];
     const departureHeader = currentFlightMode === 'A'
@@ -2950,73 +2996,90 @@ function displayFlights(flights, ACode) {
     : (isSmall ? headers["DestinationShort"] : headers["Destination"]);
     const terminalHeader = isSmall ? headers["TerminalShort"] : headers["Terminal"];
     const returnGateHeader = isSmall ? headers["ReturnGateShort"] : headers["ReturnGate"];
+    const arrivalTimeHeader = isSmall ? headers["ArrivalTimeShort"] : headers["ArrivalTime"];
+
+    // Issue #182 — sortable headers. Exactly one column is active per mode:
+    // Flight and Gate on both boards, ATA on arrivals only (departures has
+    // no time column). The <th> carries aria-sort, the <button
+    // type="button"> inside it is the keyboard-reachable control (click
+    // handler delegated on document and scoped to #output — the search
+    // tables' headers are plain text).
+    const sort = sortState[currentFlightMode];
+    const sortHeader = (key, label, thAttrs = '') => {
+        const active = sort.key === key;
+        const ariaSort = active ? ` aria-sort="${sort.dir === 'asc' ? 'ascending' : 'descending'}"` : '';
+        const indicator = active
+            ? `<span class="sort-indicator" aria-hidden="true">${sort.dir === 'asc' ? '▲' : '▼'}</span>`
+            : '';
+        return `<th${thAttrs}${ariaSort}><button type="button" class="sort-button" data-sort-key="${key}">${label}${indicator}</button></th>`;
+    };
 
     let tableContent = `
-    <table class="table table-sm table-striped table-borderless">
+    <table class="table table-sm table-striped table-borderless ${isArrivals ? 'board-arrivals' : 'board-departures'}">
         <thead class="${ACode ? `table-${ACode.toLowerCase()}` : (currentTheme === 'dark' ? 'table-secondary' : 'table-dark')}">
             <tr>
-                <th>${flightNumberHeader}</th>
+                ${sortHeader('flight', flightNumberHeader)}
                 <th ${isSmall ? 'class="text-center"' : ''}>${departureHeader}</th>
-                <th class="text-center">${terminalHeader}</th>
-                <th class="text-center">${headers["Gate"]}</th>
-                ${currentFlightMode === 'A' ? `<th class="text-center">${headers["Carousel"]}</th>` : ''}
-                ${currentFlightMode === 'D' ? `<th class="text-center">${returnGateHeader}</th>` : ''}
+                ${isArrivals ? '' : `<th class="text-center">${terminalHeader}</th>`}
+                ${sortHeader('gate', headers["Gate"], ' class="text-center"')}
+                ${isArrivals ? `<th class="text-center">${headers["Carousel"]}</th>` : ''}
+                ${isArrivals ? sortHeader('time', arrivalTimeHeader, ' class="text-center"') : `<th class="text-center">${returnGateHeader}</th>`}
             </tr>
         </thead>
         <tbody>`;
 
-    flights.forEach(flight => {
+    // Issue #145 — when the window crosses midnight, tomorrow's early-hours
+    // rows are APPENDED after today's (never merged into
+    // flightData/allSupportedFlights) and every row carries the tomorrow
+    // chip. boardTomorrowRows() (issue #145 F2) re-checks store freshness,
+    // the crossing gate, pins, cancelled-drop and the window in one place.
+    const tomorrowRows = boardTomorrowRows();
+
+    // Issue #182 — display-only sort on a COPY (flights is
+    // currentFilteredFlights, a shared reference; the ingest sort in
+    // processFetchedData stays untouched). `flight asc` is the identity —
+    // today's block then tomorrow's, exactly as before. `gate` and `time`
+    // merge both blocks into one list keyed on the gate / the effective time
+    // (neighbouring gates sit together; the chip still follows the operating
+    // date, so a today row delayed past midnight sits among chipped tomorrow
+    // rows with no chip — intended).
+    const entries = sortBoardRows(flights, tomorrowRows, sort);
+    const tomorrowArrivalsPool = tomorrowRows.length
+        ? (nextDayByState.A ?? []).filter(f => !isCancelledFlight(f))
+        : [];
+
+    entries.forEach(({ flight, tomorrow }) => {
         const cityDisplay = isSmall ? flight.CityCode : (currentLanguage === 'zh' ? flight.CityName : flight.CityEname);
         const terminalDisplay = flight.BNO ? `T${flight.BNO}` : '';
         const displayFlightNo = `${flight.ACode}${flight.FlightNo}`.replace(/\s+/g, '');
         const logoImg = hasVendoredLogo(flight.ACode)
             ? `<img alt="" width="28" height="20" src="${LOGO_BASE_URL}${flight.ACode}.gif">`
             : '';
+        // Today's rows render exactly as before (#182 only removed the
+        // Terminal cell and added ATA). Tomorrow rows (issue #145) carry the
+        // chip and the TBA gate placeholder.
+        const chip = tomorrow
+            ? `<span class="status-chip status-chip-inline">${escapeHtml(translations[currentLanguage].search.tomorrowChip)}</span>`
+            : '';
+        const gateCell = !tomorrow
+            ? flight.Gate
+            : (flight.Gate ? escapeHtml(flight.Gate) : `<span class="gate-tba">${escapeHtml(translations[currentLanguage].search.gateTba)}</span>`);
+        // Issue #182 — the ATA cell reads the same effectiveTime() helper the
+        // sort keys on (RTime, else OTime; HH:MM, seconds dropped).
+        const ataCell = escapeHtml(formatHHMM(effectiveTime(flight).time));
 
         tableContent += `
             <tr>
-                <td>${logoImg}${displayFlightNo}</td>
-                <td ${isSmall ? 'class="text-center"' : ''}>${cityDisplay}</td>
-                <td class="text-center">${terminalDisplay}</td>
-                <td class="text-center">${flight.Gate}</td>
-                ${currentFlightMode === 'A' ? `<td class="text-center">${flight.StopCode ? escapeHtml(flight.StopCode) : ''}</td>` : ''}
-                ${currentFlightMode === 'D' ? `<td class="text-center">${buildReturnGateCell(flight, isSmall)}</td>` : ''}
-            </tr>`;
-    });
-
-    // Issue #145 — when the window crosses midnight, tomorrow's early-hours
-    // rows are APPENDED after today's (never interleaved, never merged into
-    // flightData/allSupportedFlights) and every row carries the tomorrow
-    // chip. boardTomorrowRows() (issue #145 F2) re-checks store freshness,
-    // the crossing gate, pins, cancelled-drop and the window in one place.
-    const tomorrowRows = boardTomorrowRows();
-    if (tomorrowRows.length) {
-        const tomorrowArrivalsPool = (nextDayByState.A ?? []).filter(f => !isCancelledFlight(f));
-
-        tomorrowRows.forEach(flight => {
-            const cityDisplay = isSmall ? flight.CityCode : (currentLanguage === 'zh' ? flight.CityName : flight.CityEname);
-            const terminalDisplay = flight.BNO ? `T${flight.BNO}` : '';
-            const displayFlightNo = `${flight.ACode}${flight.FlightNo}`.replace(/\s+/g, '');
-            const logoImg = hasVendoredLogo(flight.ACode)
-                ? `<img alt="" width="28" height="20" src="${LOGO_BASE_URL}${flight.ACode}.gif">`
-                : '';
-            const chip = `<span class="status-chip status-chip-inline">${escapeHtml(translations[currentLanguage].search.tomorrowChip)}</span>`;
-            const gateCell = flight.Gate ? escapeHtml(flight.Gate) : `<span class="gate-tba">${escapeHtml(translations[currentLanguage].search.gateTba)}</span>`;
-            const returnCell = currentFlightMode === 'D'
-                ? buildReturnGateCellFrom(flight, tomorrowArrivalsPool, isSmall)
-                : '';
-
-            tableContent += `
-            <tr>
                 <td>${logoImg}${displayFlightNo}${chip}</td>
                 <td ${isSmall ? 'class="text-center"' : ''}>${cityDisplay}</td>
-                <td class="text-center">${terminalDisplay}</td>
+                ${isArrivals ? '' : `<td class="text-center">${terminalDisplay}</td>`}
                 <td class="text-center">${gateCell}</td>
                 ${currentFlightMode === 'A' ? `<td class="text-center">${flight.StopCode ? escapeHtml(flight.StopCode) : ''}</td>` : ''}
-                ${currentFlightMode === 'D' ? `<td class="text-center">${returnCell}</td>` : ''}
+                ${currentFlightMode === 'D' && !tomorrow ? `<td class="text-center">${buildReturnGateCell(flight, isSmall)}</td>` : ''}
+                ${currentFlightMode === 'D' && tomorrow ? `<td class="text-center">${buildReturnGateCellFrom(flight, tomorrowArrivalsPool, isSmall)}</td>` : ''}
+                ${currentFlightMode === 'A' ? `<td class="text-center">${ataCell}</td>` : ''}
             </tr>`;
-        });
-    }
+    });
 
     tableContent += `</tbody></table>`;
 
@@ -3025,6 +3088,29 @@ function displayFlights(flights, ACode) {
     document.getElementById("output").innerHTML = (flights.length === 0 && !tomorrowRows.length)
         ? `<div class="text-center">${translations[currentLanguage]["noFlights"]}</div>`
         : tableContent;
+}
+
+// Issue #182 — sortable board header click: same key → flip the direction;
+// other key → switch to it, ascending. The whole state (both modes) is
+// persisted at once, then the board re-renders WITHOUT the pop-up animation
+// — the issue #141 animate:false path: only processFetchedData() ever adds
+// .table-pop-up, displayFlights() alone never does. No fetch, no re-filter:
+// the sort runs on the rows already in memory.
+function handleSortClick(key, { refocus = false } = {}) {
+    const next = nextSortState(sortState[currentFlightMode], key, currentFlightMode);
+    if (next === sortState[currentFlightMode]) return;
+    sortState[currentFlightMode] = next;
+    setCookie(SORT_COOKIE_NAME, serializeSortCookie(sortState), 400);
+    if (document.querySelector('#output table')) {
+        displayFlights(currentFilteredFlights, currentACode);
+        // The re-render replaced the <button> that was just activated; put
+        // focus back on its successor so a keyboard user is not dropped to
+        // <body> after one toggle. Browsers only keep :focus-visible when the
+        // previous focus was keyboard-driven, so mouse users see no ring.
+        if (refocus) {
+            document.querySelector(`#output th button[data-sort-key="${key}"]`)?.focus();
+        }
+    }
 }
 
 // issue #102: encode on write / decode on read, changed together — encoding only the
@@ -3074,7 +3160,7 @@ function checkCookie(name) {
 // and having a test (src/test/cookie.test.js) assert every setCookie() call site's
 // cookie-name constant is covered by it means a persisted cookie added without also
 // registering it for renewal is a failing test, not a silent 400-day-later expiry.
-const PERSISTED_COOKIE_NAMES = [COOKIE_NAME, PLANE_TYPE_COOKIE_NAME, THEME_COOKIE_NAME, LANGUAGE_COOKIE_NAME, FORWARD_HOURS_COOKIE_NAME];
+const PERSISTED_COOKIE_NAMES = [COOKIE_NAME, PLANE_TYPE_COOKIE_NAME, THEME_COOKIE_NAME, LANGUAGE_COOKIE_NAME, FORWARD_HOURS_COOKIE_NAME, SORT_COOKIE_NAME];
 
 function renewPins() {
     PERSISTED_COOKIE_NAMES.forEach(name => {
@@ -3172,6 +3258,17 @@ function setupEventListeners() {
     });
 
     document.addEventListener('click', (event) => {
+        // Issue #182 — sortable board headers: <button> inside <th>, scoped to
+        // #output (the search tables' headers are plain text by design, so a
+        // stray data-sort-key there would never be honoured).
+        const sortButton = event.target.closest('#output th button[data-sort-key]');
+        if (sortButton) {
+            event.preventDefault();
+            handleSortClick(sortButton.getAttribute('data-sort-key'), {
+                refocus: document.activeElement === sortButton,
+            });
+        }
+
         const langLink = event.target.closest('[data-lang]');
         if (langLink) {
             event.preventDefault();
@@ -3429,6 +3526,11 @@ function initApp() {
     if (FORWARD_HOURS_OPTIONS.includes(savedHours)) {
         currentForwardHours = savedHours;
     }
+    // Issue #182 — restore the board sort per mode before the first fetch.
+    // parseSortCookie() is total (unknown segments / keys / directions fall
+    // back per mode; D=time-* is rejected), so a corrupt cookie can never
+    // throw at boot — it just yields today's order.
+    sortState = parseSortCookie(getCookie(SORT_COOKIE_NAME));
     restoreSearchSession();
     detectLanguage();
     initTheme();

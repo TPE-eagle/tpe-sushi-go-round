@@ -464,11 +464,21 @@ body {
   --bs-table-bg: #e2e3e5;
 }
 
-/* Flight table typography. Baseline nudged up a notch for readability; Gate
- * and Carousel (columns 4-5) get an extra bump plus tabular-nums since those
- * are the two values a crew member actually came here to read. Flight code
- * column also goes tabular-nums + 600 so "BR35" reads as an identifier, not
- * prose. */
+/* Flight table typography. Baseline nudged up a notch for readability; the
+ * value columns — Gate, plus whatever sits in columns 4-5 (Carousel / ATA in
+ * arrivals, Return Gate in departures) — get an extra bump plus tabular-nums
+ * since those are the values a crew member actually came here to read.
+ * Flight code column also goes tabular-nums + 600 so "BR35" reads as an
+ * identifier, not prose.
+ *
+ * Issue #182 — the two boards now have DIFFERENT column sets (A: Flight /
+ * Origin / Gate / Carousel / ATA — Terminal dropped; D: unchanged: Flight /
+ * Destination / Terminal / Gate / Return Gate), so this positional rule is
+ * mode-aware through the table's board-arrivals / board-departures class:
+ * the arrivals gate sits in column 3 and must not lose its emphasis, while
+ * ATA (column 5) picks up the same bump. The return-gate de-emphasis below
+ * only ever matches a .return-gate-cell span, which arrivals never render,
+ * so ATA cannot inherit it. */
 .flight-board table {
   font-size: 1.0625rem;
 }
@@ -477,10 +487,44 @@ body {
   font-weight: 600;
 }
 .flight-board table tbody td:nth-child(4),
-.flight-board table tbody td:nth-child(5) {
+.flight-board table tbody td:nth-child(5),
+.flight-board table.board-arrivals tbody td:nth-child(3) {
   font-size: 1.125rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+/* Issue #182 — sortable board headers. The control is a real <button>
+ * inside the <th> (keyboard reachable); it must read as the header text it
+ * replaces, so every bit of button chrome is reset and the type inherits
+ * from the th. Affordance: a dotted underline on hover / keyboard focus
+ * only — the active column is already marked by its indicator + aria-sort. */
+.flight-board table thead th .sort-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.flight-board table thead th .sort-button:hover,
+.flight-board table thead th .sort-button:focus-visible {
+  text-decoration: underline dotted;
+  text-underline-offset: 0.2em;
+}
+.flight-board table thead th .sort-button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.flight-board table thead th .sort-indicator {
+  display: inline-block;
+  margin-left: 0.3em;
+  font-size: 0.65em;
+  vertical-align: 0.25em;
 }
 /* Issue #33 amendment — the display design flips the emphasis vs the
  * original implementation: the DEPARTURE gate (column 4, already bold via
