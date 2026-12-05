@@ -8,7 +8,9 @@
 // for ordering), and so the Sort cookie's format is pinned by unit tests
 // (src/test/boardSort.test.js) rather than only by the code that parses it.
 
-export const SORT_KEYS = ['flight', 'time'];
+// `flight` and `gate` exist on both boards; `time` only on arrivals
+// (departures has no time column — the cookie parser rejects D=time-*).
+export const SORT_KEYS = ['flight', 'gate', 'time'];
 export const SORT_DIRS = ['asc', 'desc'];
 export const SORT_MODES = ['A', 'D'];
 
@@ -48,13 +50,17 @@ export function formatHHMM(time) {
 
 // Sort key for the time column: date+time parsed as UTC+8 (the rule
 // filterFutureFlights and boardTomorrowRows already apply — the API dates
-// as `YYYY/MM/DD`, so slashes become dashes before Date() sees them).
-// NaN when either field is missing or unparseable; the comparator puts
-// those rows last and never drops them.
+// as `YYYY/MM/DD`, so slashes become dashes before Date() sees them). A
+// single-digit hour is padded before Date() sees it ("T9:05:00" is not a
+// valid ISO time and would key as NaN) — the hour only, so the key stays
+// in step with formatHHMM, which shows 9:05 as 09:05. NaN when either
+// field is missing or unparseable; the comparator puts those rows last and
+// never drops them.
 export function timeKeyMs(flight) {
     const { date, time } = effectiveTime(flight);
     if (!date || !time) return NaN;
-    const ms = new Date(`${date.replace(/\//g, '-')}T${time}+08:00`).getTime();
+    const hourPadded = time.replace(/^(\d)(?=:)/, '0$1');
+    const ms = new Date(`${date.replace(/\//g, '-')}T${hourPadded}+08:00`).getTime();
     return Number.isNaN(ms) ? NaN : ms;
 }
 
@@ -76,6 +82,35 @@ export function compareByFlight(a, b) {
     return noA < noB ? -1 : 1;
 }
 
+// Gate key: letter prefix, numeric part, any letter suffix. Live gates are
+// `^[A-Z][0-9]+` or the same with an `R` suffix (remote stand); a value that
+// does not fit — empty, whitespace, the `TBA` placeholder, anything else —
+// is `null`, i.e. "no gate": the comparator sinks those rows to the end in
+// BOTH directions rather than guessing at a position for them.
+export function gateKey(flight) {
+    const gate = String(flight?.Gate ?? '').trim().toUpperCase();
+    if (gate === '' || gate === 'TBA') return null;
+    const match = /^([A-Z])(\d+)([A-Z]*)$/.exec(gate);
+    if (!match) return null;
+    return { letter: match[1], number: parseInt(match[2], 10), suffix: match[3] };
+}
+
+// Letter (A→Z) → number (numeric: D2 before D10) → suffix (ascending: D5
+// before D5R before D6). Rows without a key sort after every real gate,
+// regardless of the caller's direction.
+export function compareByGate(a, b) {
+    const keyA = gateKey(a);
+    const keyB = gateKey(b);
+    if (keyA === null || keyB === null) {
+        if (keyA === keyB) return 0;
+        return keyA === null ? 1 : -1;
+    }
+    if (keyA.letter !== keyB.letter) return keyA.letter < keyB.letter ? -1 : 1;
+    if (keyA.number !== keyB.number) return keyA.number < keyB.number ? -1 : 1;
+    if (keyA.suffix !== keyB.suffix) return keyA.suffix < keyB.suffix ? -1 : 1;
+    return 0;
+}
+
 // Sort a COPY for display. `todayRows` and `tomorrowRows` are the two
 // blocks displayFlights already renders (today's window rows, then the
 // chip-marked next-day rows); both are shared references (flightData /
@@ -86,12 +121,19 @@ export function compareByFlight(a, b) {
 //                 order given (the ingest order) — byte-identical to the
 //                 pre-#182 board.
 //   flight desc → the same two blocks, each reversed by flight order.
+//   gate *      → ONE list: today's and tomorrow's rows by gate, so
+//                 neighbouring gates sit together (the owner's reason for
+//                 the key); gateless rows last.
 //   time *      → ONE list: today's and tomorrow's rows ordered by the
-//                 effective time (time → flight order → original index, so
-//                 equal times never jitter between renders). The chip still
-//                 follows the operating date (a today row delayed past
-//                 midnight sits among chipped tomorrow rows, unchipped).
-//                 Unparseable times go last in BOTH directions.
+//                 effective time. The chip still follows the operating date
+//                 (a today row delayed past midnight sits among chipped
+//                 tomorrow rows, unchipped). Unparseable times go last in
+//                 BOTH directions.
+//
+// Descending reverses the SORT KEY ONLY. The tiebreaks — flight order, then
+// the original index — stay ascending in both directions, so rows that tie
+// on the key read A→Z whichever way the header points (a reversal that also
+// flipped the tiebreaks would turn a same-minute / same-gate group Z→A).
 export function sortBoardRows(todayRows, tomorrowRows, sort) {
     const entries = [
         ...todayRows.map((flight, index) => ({ flight, index, tomorrow: false })),
@@ -101,16 +143,32 @@ export function sortBoardRows(todayRows, tomorrowRows, sort) {
     if (sort.key === 'flight' && sort.dir === 'asc') return entries;
 
     const sign = sort.dir === 'desc' ? -1 : 1;
-    const byIndex = (a, b) => (a.index - b.index) * sign;
-    const byFlightThenIndex = (a, b) => compareByFlight(a.flight, b.flight) * sign || byIndex(a, b);
+    // Tiebreaks never take the sign (see above).
+    const byIndex = (a, b) => a.index - b.index;
+    const byFlightThenIndex = (a, b) => compareByFlight(a.flight, b.flight) || byIndex(a, b);
 
     if (sort.key === 'flight') {
-        // Blocks stay (today first); only the order inside each block flips.
+        // Blocks stay (today first); only the flight order inside each block flips.
+        const byFlight = (a, b) => compareByFlight(a.flight, b.flight) * sign || byIndex(a, b);
         const todayEnd = todayRows.length;
         return [
-            ...entries.slice(0, todayEnd).sort(byFlightThenIndex),
-            ...entries.slice(todayEnd).sort(byFlightThenIndex),
+            ...entries.slice(0, todayEnd).sort(byFlight),
+            ...entries.slice(todayEnd).sort(byFlight),
         ];
+    }
+
+    if (sort.key === 'gate') {
+        return entries.sort((a, b) => {
+            // Gateless rows are decided BEFORE the direction is applied:
+            // compareByGate alone would return +1 for them, and × -1 under
+            // desc would float them to the top instead of sinking them.
+            const aNone = gateKey(a.flight) === null;
+            const bNone = gateKey(b.flight) === null;
+            if (aNone !== bNone) return aNone ? 1 : -1;
+            const cmp = compareByGate(a.flight, b.flight);
+            if (cmp === 0) return byFlightThenIndex(a, b);
+            return cmp * sign;
+        });
     }
 
     return entries.sort((a, b) => {
@@ -137,7 +195,7 @@ export function nextSortState(current, key, mode) {
 }
 
 // Sort cookie codec. One string carries both modes, segments in any order:
-//   A=time-desc;D=flight-asc
+//   A=gate-asc;D=flight-asc
 // Parsed PER MODE: unknown segments are ignored, and an unknown key or
 // direction — or D=time-* (departures has no time column) — falls back to
 // that mode's default while the other mode keeps its valid value. Total on

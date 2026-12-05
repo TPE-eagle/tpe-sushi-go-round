@@ -99,12 +99,12 @@ let currentFlightMode = 'A'; // 'A' for Arrival, 'D' for Departure
 // mode/language switches and pull-to-refresh, like the plane type pin's
 // in-session behaviour.
 let currentForwardHours = 2;
-// Issue #182 — board sort per flight mode, { key: 'flight' | 'time', dir:
-// 'asc' | 'desc' }; arrivals and departures remember their own. Default
+// Issue #182 — board sort per flight mode, { key: 'flight' | 'gate' | 'time',
+// dir: 'asc' | 'desc' }; arrivals and departures remember their own. Default
 // (no cookie / bad cookie) is flight asc = today's ingest order, so the board
 // is byte-identical to the pre-#182 one until a header is clicked.
-// Departures has no time column, so only 'flight' is reachable there (the
-// cookie parser rejects D=time-* back to the default). Restored once in
+// Departures has no time column, so 'flight' and 'gate' are reachable there
+// (the cookie parser rejects D=time-* back to the default). Restored once in
 // initApp(); the board only — the search tables keep their relevance order.
 let sortState = defaultSortState();
 // Issue #88 — airline-supported, pre-time-filter copy of the last fetched
@@ -266,9 +266,10 @@ const translations = {
             "CarouselShort": "轉盤",
             "ReturnGate": "回程登機門",
             "ReturnGateShort": "回程門",
-            // Issue #182 — arrivals' last column: the effective arrival time (RTime, else OTime). "ATA" is the owner's term in every language.
-            "ArrivalTime": "ATA",
-            "ArrivalTimeShort": "ATA"
+            // Issue #182 — arrivals' last column: the effective arrival time (RTime, else OTime).
+            // The header is translated (owner, 02:51Z); "ATA" is only the issue's name for the column.
+            "ArrivalTime": "抵達",
+            "ArrivalTimeShort": "抵達"
         },
         "search": {
             "open": "搜尋航班",
@@ -394,8 +395,8 @@ const translations = {
             "CarouselShort": "Carousel",
             "ReturnGate": "Return Gate",
             "ReturnGateShort": "Return",
-            "ArrivalTime": "ATA",
-            "ArrivalTimeShort": "ATA"
+            "ArrivalTime": "Arrival",
+            "ArrivalTimeShort": "Arrival"
         },
         "search": {
             "open": "Search flights",
@@ -521,8 +522,8 @@ const translations = {
             "CarouselShort": "回転台",
             "ReturnGate": "復路ゲート",
             "ReturnGateShort": "復路",
-            "ArrivalTime": "ATA",
-            "ArrivalTimeShort": "ATA"
+            "ArrivalTime": "到着",
+            "ArrivalTimeShort": "到着"
         },
         "search": {
             "open": "フライト検索",
@@ -2789,9 +2790,10 @@ function renderSearchResults() {
 
 // One table per direction, mirroring displayFlights' column set exactly so
 // the nth-child styling and the crew's muscle memory both carry over
-// (issue #182 — arrivals dropped Terminal and gained ATA last; departures
-// unchanged):
-//   A: flight, origin, Gate, Carousel, ATA
+// (issue #182 — arrivals dropped Terminal and gained the translated arrival
+// time label last; departures unchanged). The search table shares the board's
+// header TEXT but none of its controls — every th here is plain text:
+//   A: flight, origin, Gate, Carousel, Arrival
 //   D: flight, destination, terminal, Gate, ReturnGate
 function buildSearchTable(rows, direction, isSmall, tomorrowStr = null) {
     const t = translations[currentLanguage];
@@ -2996,11 +2998,12 @@ function displayFlights(flights, ACode) {
     const returnGateHeader = isSmall ? headers["ReturnGateShort"] : headers["ReturnGate"];
     const arrivalTimeHeader = isSmall ? headers["ArrivalTimeShort"] : headers["ArrivalTime"];
 
-    // Issue #182 — sortable headers. Exactly one column is active per mode
-    // (departures has no time column, so only Flight is sortable there): the
-    // <th> carries aria-sort, the <button type="button"> inside it is the
-    // keyboard-reachable control (click handler delegated on document and
-    // scoped to #output — the search tables' headers are plain text).
+    // Issue #182 — sortable headers. Exactly one column is active per mode:
+    // Flight and Gate on both boards, ATA on arrivals only (departures has
+    // no time column). The <th> carries aria-sort, the <button
+    // type="button"> inside it is the keyboard-reachable control (click
+    // handler delegated on document and scoped to #output — the search
+    // tables' headers are plain text).
     const sort = sortState[currentFlightMode];
     const sortHeader = (key, label, thAttrs = '') => {
         const active = sort.key === key;
@@ -3018,7 +3021,7 @@ function displayFlights(flights, ACode) {
                 ${sortHeader('flight', flightNumberHeader)}
                 <th ${isSmall ? 'class="text-center"' : ''}>${departureHeader}</th>
                 ${isArrivals ? '' : `<th class="text-center">${terminalHeader}</th>`}
-                <th class="text-center">${headers["Gate"]}</th>
+                ${sortHeader('gate', headers["Gate"], ' class="text-center"')}
                 ${isArrivals ? `<th class="text-center">${headers["Carousel"]}</th>` : ''}
                 ${isArrivals ? sortHeader('time', arrivalTimeHeader, ' class="text-center"') : `<th class="text-center">${returnGateHeader}</th>`}
             </tr>
@@ -3035,10 +3038,11 @@ function displayFlights(flights, ACode) {
     // Issue #182 — display-only sort on a COPY (flights is
     // currentFilteredFlights, a shared reference; the ingest sort in
     // processFetchedData stays untouched). `flight asc` is the identity —
-    // today's block then tomorrow's, exactly as before. `time` merges both
-    // blocks into one list keyed on the effective time; the chip still
-    // follows the operating date, so a today row delayed past midnight sits
-    // among chipped tomorrow rows with no chip (intended).
+    // today's block then tomorrow's, exactly as before. `gate` and `time`
+    // merge both blocks into one list keyed on the gate / the effective time
+    // (neighbouring gates sit together; the chip still follows the operating
+    // date, so a today row delayed past midnight sits among chipped tomorrow
+    // rows with no chip — intended).
     const entries = sortBoardRows(flights, tomorrowRows, sort);
     const tomorrowArrivalsPool = tomorrowRows.length
         ? (nextDayByState.A ?? []).filter(f => !isCancelledFlight(f))

@@ -73,10 +73,13 @@ test.describe('API Integration Tests', () => {
                          tableContent.includes('多倫多') || tableContent.includes('東京') || tableContent.includes('洛杉磯')
       expect(hasCityData).toBeTruthy()
       
-      // Issue #182 — the arrivals board dropped Terminal for the ATA column
-      // (RTime as HH:MM; the mock's revised times are 12:10–12:50). Terminal
-      // is departures-only now — covered by e2e/board-sort.spec.js.
-      expect(tableContent.includes('ATA')).toBeTruthy()
+      // Issue #182 — the arrivals board dropped Terminal for the arrival-time
+      // column (RTime as HH:MM; the mock's revised times are 12:10–12:50). The
+      // header is a translated word (zh 抵達 / en Arrival / ja 到着 — owner
+      // 02:51Z), never a bare "ATA"; the per-language labels are pinned in
+      // e2e/board-sort.spec.js. Terminal is departures-only now — covered there too.
+      expect(/Arrival|抵達|到着/.test(tableContent)).toBeTruthy()
+      expect(/\bATA\b/.test(tableContent)).toBeFalsy()
       expect(tableContent.match(/\b1[23]:[0-5][0-9]\b/)).not.toBeNull()
       expect(tableContent.match(/\bT[12]\b/)).toBeNull()
       

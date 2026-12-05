@@ -1,8 +1,10 @@
-// Issue #182 — arrivals board: Terminal dropped, ATA (RTime, else OTime)
-// added last, sortable by flight number / ATA with a cookie-persisted
-// choice. Departures keep exactly their columns. The pure comparator and the
-// Sort-cookie codec are unit-tested (src/test/boardSort.test.js); this spec
-// covers the wiring end to end on a mock route.
+// Issue #182 — arrivals board: Terminal dropped, the translated arrival
+// time column (zh 抵達 / en Arrival / ja 到着; "ATA" is only the issue's
+// name for it — RTime, else OTime) added last, sortable by flight number /
+// gate / arrival time with a cookie-persisted choice. Departures keep
+// exactly their columns (Flight and Gate sortable). The pure comparator and
+// the Sort-cookie codec are unit-tested (src/test/boardSort.test.js); this
+// spec covers the wiring end to end on a mock route.
 import { test, expect } from '@playwright/test'
 import { setupMockApiRoute, blockGoogleAnalytics, fixedAtUtc8, getCurrentUTC8Date } from './test-helpers.js'
 
@@ -19,6 +21,11 @@ const ARRIVALS = () => {
     { ACode: 'CI', AName: 'China Airlines', FlightNo: '100', Gate: 'D1', ODate: today, OTime: '11:00:00', RDate: today, RTime: '', CityCode: 'HKG', CityEname: 'Hong Kong', CityName: '香港', BNO: 1, Memo: '', StopCode: '01', PlaneNo: 'A330-300', flightCode: 'CI100' },
   ]
 }
+
+// English header label for the arrivals time column (issue #182 §4: the
+// header is translated — this spec runs in en-US; zh / ja are covered by the
+// translation test below).
+const ARRIVAL_HEADER = 'Arrival'
 
 const INGEST_ORDER = ['BR113', 'BR200', 'CI100']
 const TIME_ASC = ['BR113', 'CI100', 'BR200']
@@ -69,12 +76,14 @@ test.describe('Arrivals board — ATA column + sortable headers (issue #182)', (
     await page.clock.setFixedTime(fixedAtUtc8(11, 0))
   })
 
-  test('arrivals columns are Flight / Origin / Gate / Carousel / ATA; the ATA cell reads RTime, else OTime, as HH:MM', async ({ page }) => {
+  test('arrivals columns are Flight / Origin / Gate / Carousel / Arrival; the time cell reads RTime, else OTime, as HH:MM', async ({ page }) => {
     await gotoBoard(page)
 
     await expect(board(page)).toHaveClass(/board-arrivals/)
     const heads = board(page).locator('thead th')
-    await expect(heads).toHaveText(['Flight Number▲', 'Departure', 'Gate', 'Carousel', 'ATA'])
+    await expect(heads).toHaveText(['Flight Number▲', 'Departure', 'Gate', 'Carousel', ARRIVAL_HEADER])
+    // The bare "ATA" label is gone (owner, 02:51Z) — the header is a word, not an acronym.
+    await expect(page.locator('#output')).not.toContainText(/\bATA\b/)
     // Terminal is gone from arrivals only (no T1 / T2 anywhere on the board).
     await expect(page.locator('#output')).not.toContainText(/\bT[12]\b/)
 
@@ -94,7 +103,7 @@ test.describe('Arrivals board — ATA column + sortable headers (issue #182)', (
     await page.setViewportSize({ width: 375, height: 800 })
     await gotoBoard(page)
 
-    await expect(board(page).locator('thead th')).toHaveText(['Flt. No▲', 'Dep.', 'Gate', 'Carousel', 'ATA'])
+    await expect(board(page).locator('thead th')).toHaveText(['Flt. No▲', 'Dep.', 'Gate', 'Carousel', ARRIVAL_HEADER])
     const rows = board(page).locator('tbody tr')
     await expect(rows.nth(0).locator('td')).toHaveText(['BR113', 'NRT', 'C1', '05', '10:24'])
     await expect(rows.nth(2).locator('td')).toHaveText(['CI100', 'HKG', 'D1', '01', '11:00'])
@@ -207,15 +216,22 @@ test.describe('Arrivals board — ATA column + sortable headers (issue #182)', (
     expect(await sortCookie(page)).toBe('A=time-desc;D=flight-desc')
   })
 
-  test('the departures board is unchanged: Terminal / Return Gate stay, no ATA column, only Flight is sortable', async ({ page }) => {
+  test('the departures board is unchanged: Terminal / Return Gate stay, no arrival-time column, Flight and Gate are sortable, no time button', async ({ page }) => {
     test.slow() // a mode toggle plus the return-leg back-fill render inside the default 10 s budget
     await gotoBoard(page)
     await toggleMode(page, 'board-departures')
 
+    // The Gate th now wraps a <button> whose text is the same "Gate" label.
     await expect(board(page).locator('thead th')).toHaveText(['Flight Number▲', 'Destination', 'Terminal', 'Gate', 'Return Gate'])
-    await expect(board(page).locator('thead th button')).toHaveCount(1)
+    await expect(board(page).locator('thead th button')).toHaveCount(2)
+    await expect(board(page).locator('th button[data-sort-key="flight"]')).toHaveCount(1)
+    await expect(board(page).locator('th button[data-sort-key="gate"]')).toHaveCount(1)
     await expect(board(page).locator('th button[data-sort-key="time"]')).toHaveCount(0)
+    // Terminal and Return Gate headers stay plain text.
+    await expect(board(page).locator('thead th:nth-child(3) button')).toHaveCount(0)
+    await expect(board(page).locator('thead th:nth-child(5) button')).toHaveCount(0)
     await expect(page.locator('#output')).not.toContainText(/\bATA\b/)
+    await expect(page.locator('#output')).not.toContainText(ARRIVAL_HEADER)
     const rows = board(page).locator('tbody tr')
     await expect(rows.nth(0).locator('td')).toHaveText(['BR113', 'Tokyo', 'T1', 'C1', ''])
     await expect(rows.nth(1).locator('td')).toHaveText(['BR200', 'Osaka', 'T2', 'C2', ''])
@@ -228,7 +244,7 @@ test.describe('Arrivals board — ATA column + sortable headers (issue #182)', (
     await expect(flightNumbers(page)).toHaveText(INGEST_ORDER)
   })
 
-  test('search table mirrors the arrivals columns with a PLAIN ATA header and keeps its relevance order regardless of the board sort', async ({ page }) => {
+  test('search table mirrors the arrivals columns with PLAIN Arrival and Gate headers and keeps its relevance order regardless of the board sort', async ({ page }) => {
     test.slow() // the lazy departures search store fetch lands inside the default 10 s budget
     await seedSortCookie(page, 'A=time-desc;D=flight-asc')
     await gotoBoard(page)
@@ -243,7 +259,7 @@ test.describe('Arrivals board — ATA column + sortable headers (issue #182)', (
     await expect(page.locator('#search-results table.search-table.board-departures')).toHaveCount(1)
 
     const arrivals = page.locator('#search-results table.search-table.board-arrivals')
-    await expect(arrivals.locator('thead th')).toHaveText(['Flight Number', 'Departure', 'Gate', 'Carousel', 'ATA'])
+    await expect(arrivals.locator('thead th')).toHaveText(['Flight Number', 'Departure', 'Gate', 'Carousel', ARRIVAL_HEADER])
     // Not clickable, no aria-sort, no indicator — it can never read as overriding the relevance order.
     await expect(page.locator('#search-results th button')).toHaveCount(0)
     await expect(page.locator('#search-results th[aria-sort]')).toHaveCount(0)
@@ -262,5 +278,159 @@ test.describe('Arrivals board — ATA column + sortable headers (issue #182)', (
     await expect(departures.locator('tbody tr')).toHaveCount(1)
     await expect(departures.locator('tbody tr td:first-child')).toHaveText(['CI100'])
     await expect(departures.locator('tbody tr td:nth-child(3)')).toHaveText(['T1'])
+  })
+})
+
+// Gate fixture (owner addition 02:15Z). Ingest order: BR100, BR200, BR300,
+// CI100, CI200, JX100, JX200, JX300. The gates exercise every rule: numeric
+// (C9 < C10), suffix (B1 < B1R, C9 < C9R), and two gateless rows — an empty
+// Gate and the TBA placeholder — which must sink to the end in BOTH
+// directions. Every row sits inside both mode windows at the frozen 11:00
+// (A: 10:20→, D: 11:00→).
+const GATE_ROWS = () => {
+  const today = getCurrentUTC8Date()
+  const base = { ODate: today, RDate: today, CityCode: 'NRT', CityEname: 'Tokyo', CityName: '東京', BNO: 1, Memo: '', StopCode: '05', PlaneNo: 'A321neo' }
+  const t = (mm) => `11:${mm}:00`
+  return [
+    { ...base, ACode: 'BR', AName: 'EVA Air', FlightNo: '100', Gate: 'C10', OTime: t('10'), RTime: t('10'), flightCode: 'BR100' },
+    { ...base, ACode: 'BR', AName: 'EVA Air', FlightNo: '200', Gate: 'C9', OTime: t('15'), RTime: t('15'), flightCode: 'BR200' },
+    { ...base, ACode: 'BR', AName: 'EVA Air', FlightNo: '300', Gate: 'C9R', OTime: t('20'), RTime: t('20'), flightCode: 'BR300' },
+    { ...base, ACode: 'CI', AName: 'China Airlines', FlightNo: '100', Gate: 'D2', OTime: t('25'), RTime: t('25'), flightCode: 'CI100' },
+    { ...base, ACode: 'CI', AName: 'China Airlines', FlightNo: '200', Gate: 'B1R', OTime: t('30'), RTime: t('30'), flightCode: 'CI200' },
+    { ...base, ACode: 'JX', AName: 'STARLUX Airlines', FlightNo: '100', Gate: 'B1', OTime: t('35'), RTime: t('35'), flightCode: 'JX100' },
+    { ...base, ACode: 'JX', AName: 'STARLUX Airlines', FlightNo: '200', Gate: '', OTime: t('40'), RTime: t('40'), flightCode: 'JX200' },
+    { ...base, ACode: 'JX', AName: 'STARLUX Airlines', FlightNo: '300', Gate: 'TBA', OTime: t('45'), RTime: t('45'), flightCode: 'JX300' },
+  ]
+}
+const GATE_INGEST = ['BR100', 'BR200', 'BR300', 'CI100', 'CI200', 'JX100', 'JX200', 'JX300']
+const GATE_ASC = ['JX100', 'CI200', 'BR200', 'BR300', 'BR100', 'CI100', 'JX200', 'JX300']
+const GATE_DESC = ['CI100', 'BR100', 'BR300', 'BR200', 'CI200', 'JX100', 'JX200', 'JX300']
+
+const gateCells = (page) => board(page).locator('tbody tr td:nth-child(3)') // Gate is column 3 on arrivals, 4 on departures
+
+test.describe('Board gate sort — both boards (issue #182, owner addition 02:15Z)', () => {
+  test.use({ locale: 'en-US' })
+
+  test.beforeEach(async ({ page }) => {
+    await blockGoogleAnalytics(page)
+    await setupMockApiRoute(page, GATE_ROWS())
+    await page.clock.setFixedTime(fixedAtUtc8(11, 0))
+  })
+
+  test('arrivals: Gate header click → letter → number → suffix ascending with gateless rows last; second click → descending with gateless rows STILL last', async ({ page }) => {
+    await gotoBoard(page)
+    await expect(flightNumbers(page)).toHaveText(GATE_INGEST)
+    await expect(thFor(page, 'gate')).not.toHaveAttribute('aria-sort', /.+/)
+
+    await thFor(page, 'gate').locator('button').click()
+    await expect(flightNumbers(page)).toHaveText(GATE_ASC)
+    await expect(gateCells(page)).toHaveText(['B1', 'B1R', 'C9', 'C9R', 'C10', 'D2', '', 'TBA'])
+    await expect(thFor(page, 'gate')).toHaveAttribute('aria-sort', 'ascending')
+    await expect(thFor(page, 'gate').locator('.sort-indicator')).toHaveText('▲')
+    await expect(thFor(page, 'flight')).not.toHaveAttribute('aria-sort', /.+/)
+    await expect(thFor(page, 'time')).not.toHaveAttribute('aria-sort', /.+/)
+    await expect(board(page).locator('.sort-indicator')).toHaveCount(1)
+    // animate:false path — no pop-up replay on the sorted re-render.
+    await page.waitForTimeout(150)
+    await expect(board(page)).not.toHaveClass(/table-pop-up/)
+
+    await thFor(page, 'gate').locator('button').click()
+    await expect(flightNumbers(page)).toHaveText(GATE_DESC)
+    await expect(gateCells(page)).toHaveText(['D2', 'C10', 'C9R', 'C9', 'B1R', 'B1', '', 'TBA'])
+    await expect(thFor(page, 'gate')).toHaveAttribute('aria-sort', 'descending')
+    await expect(thFor(page, 'gate').locator('.sort-indicator')).toHaveText('▼')
+
+    expect(await sortCookie(page)).toBe('A=gate-desc;D=flight-asc')
+  })
+
+  test('gate sort survives a reload; a seeded A=gate-asc cookie starts the board in gate order', async ({ page }) => {
+    await gotoBoard(page)
+    await thFor(page, 'gate').locator('button').click()
+    await expect(flightNumbers(page)).toHaveText(GATE_ASC)
+
+    await page.reload()
+    await page.waitForSelector('#output table tbody tr', { timeout: 15000 })
+    await expect(flightNumbers(page)).toHaveText(GATE_ASC)
+    await expect(thFor(page, 'gate')).toHaveAttribute('aria-sort', 'ascending')
+
+    // The owner's example cookie round-trips through the parser on a cold load too.
+    const fresh = await page.context().newPage()
+    await blockGoogleAnalytics(fresh)
+    await setupMockApiRoute(fresh, GATE_ROWS())
+    await fresh.clock.setFixedTime(fixedAtUtc8(11, 0))
+    await seedSortCookie(fresh, 'A=gate-asc;D=flight-asc')
+    await gotoBoard(fresh)
+    await expect(flightNumbers(fresh)).toHaveText(GATE_ASC)
+    await expect(thFor(fresh, 'gate')).toHaveAttribute('aria-sort', 'ascending')
+  })
+
+  test('departures: the Gate header toggles there too, Gate stays column 4, and each board remembers its own gate sort', async ({ page }) => {
+    test.slow() // two mode toggles, each a fetch cycle, inside the default 10 s budget
+    await gotoBoard(page)
+    await toggleMode(page, 'board-departures')
+
+    await expect(board(page).locator('thead th')).toHaveText(['Flight Number▲', 'Destination', 'Terminal', 'Gate', 'Return Gate'])
+    await expect(flightNumbers(page)).toHaveText(GATE_INGEST)
+    await expect(board(page).locator('tbody tr td:nth-child(3)')).toHaveText(Array(8).fill('T1')) // Terminal still column 3
+    const gatesD = board(page).locator('tbody tr td:nth-child(4)')
+
+    await thFor(page, 'gate').locator('button').click()
+    await expect(flightNumbers(page)).toHaveText(GATE_ASC)
+    await expect(gatesD).toHaveText(['B1', 'B1R', 'C9', 'C9R', 'C10', 'D2', '', 'TBA'])
+    await expect(thFor(page, 'gate')).toHaveAttribute('aria-sort', 'ascending')
+    expect(await sortCookie(page)).toBe('A=flight-asc;D=gate-asc')
+
+    // Back to arrivals: still at its default; the D choice did not leak.
+    await toggleMode(page, 'board-arrivals')
+    await expect(flightNumbers(page)).toHaveText(GATE_INGEST)
+    await expect(thFor(page, 'flight')).toHaveAttribute('aria-sort', 'ascending')
+
+    // Gate → time switch on arrivals keeps D's gate choice in the cookie.
+    await thFor(page, 'time').locator('button').click()
+    expect(await sortCookie(page)).toBe('A=time-asc;D=gate-asc')
+  })
+})
+
+test.describe('Arrivals time header is translated (issue #182 §4, owner 02:51Z)', () => {
+  test.use({ locale: 'en-US' })
+
+  test.beforeEach(async ({ page }) => {
+    await blockGoogleAnalytics(page)
+    await setupMockApiRoute(page, ARRIVALS())
+    await page.clock.setFixedTime(fixedAtUtc8(11, 0))
+  })
+
+  test('zh 抵達 and ja 到着 on the board and in the arrivals search table; the short (mobile) variant is the same word', async ({ page }) => {
+    await gotoBoard(page)
+    const lastHeader = board(page).locator('thead th').last()
+    await expect(lastHeader).toHaveText(ARRIVAL_HEADER)
+
+    // zh — board, then the search table (plain th, same word).
+    await page.click('[data-lang="zh"]')
+    await page.waitForSelector('[data-lang="zh"].active', { timeout: 8000 })
+    await expect(lastHeader).toHaveText('抵達')
+    await expect(board(page).locator('thead th button[data-sort-key="time"]')).toHaveText('抵達')
+    await page.click('#search-toggle')
+    await page.waitForSelector('#search-bar:not([hidden])', { timeout: 8000 })
+    await page.fill('#search-input', '113')
+    await page.waitForSelector('#search-results table.search-table.board-arrivals', { timeout: 8000 })
+    await expect(page.locator('#search-results table.search-table.board-arrivals thead th').last()).toHaveText('抵達')
+    await expect(page.locator('#search-results')).not.toContainText(/\bATA\b/)
+
+    // ja at ≤768px — the short variant (ArrivalTimeShort) is the same word. The
+    // header is chosen at render time, so a reload (the lang cookie persists)
+    // is what picks the short label up.
+    await page.click('[data-lang="jp"]')
+    await page.waitForSelector('[data-lang="jp"].active', { timeout: 8000 })
+    await expect(lastHeader).toHaveText('到着')
+    await page.setViewportSize({ width: 375, height: 800 })
+    await page.reload()
+    await page.waitForSelector('#output table tbody tr', { timeout: 15000 })
+    await expect(board(page).locator('thead th').last()).toHaveText('到着')
+    await expect(board(page).locator('thead th button[data-sort-key="time"]')).toHaveText('到着')
+    // The Flight header DID switch to its short form (番号 vs フライト番号) — proves
+    // the ≤768px variant is in play, so 到着 here is ArrivalTimeShort.
+    await expect(board(page).locator('thead th').first()).toHaveText('番号▲')
+    await expect(page.locator('#output')).not.toContainText(/\bATA\b/)
   })
 })
