@@ -34,3 +34,4 @@ export default defineConfig({
     reuseExistingServer: !process.env.CI,
   },
 })
+// ci-probe for #186: pristine-main baseline; this comment line exists only so the PR diff is non-empty (an empty commit is skipped by the paths filter). No functional change.
