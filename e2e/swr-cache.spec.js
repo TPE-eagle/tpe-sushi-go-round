@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { blockGoogleAnalytics, getCurrentUTC8Date } from './test-helpers.js'
+import { blockGoogleAnalytics, getCurrentUTC8Date, pinBootClock } from './test-helpers.js'
 
 // Issue #141 — SWR cache behaviour. These specs opt into the SWR cache with
 // `?e2e-swr=1` (the localhost test host otherwise disables cache reads and
@@ -42,8 +42,7 @@ function fulfillFlights(route, date) {
   })
 }
 
-async function seedCacheViaColdLoad(page) {
-  const date = getCurrentUTC8Date()
+async function seedCacheViaColdLoad(page, date = getCurrentUTC8Date()) {
   let requests = 0
   await page.route(FLIGHT_API, async (route) => {
     requests += 1
@@ -58,8 +57,20 @@ async function seedCacheViaColdLoad(page) {
 }
 
 test.describe('SWR cache-first board (issue #141)', () => {
+  // The instant the page clock is pinned to for the current test (set in
+  // beforeEach). Node-side dates below derive from it — not from the real
+  // clock — so the cache key the specs compute and the one the app wrote
+  // always agree.
+  let pinnedNow
+
   test.beforeEach(async ({ page }) => {
     await blockGoogleAnalytics(page)
+    // Issue #186 — every test below asserts an exact POST count. Once the
+    // board window crosses midnight (evening UTC+8) the app issues its
+    // next-day POST too (issue #145: same URL, same AState), so the cold
+    // load sends two and every count is off by one. Pin Date to a daytime
+    // moment; timers stay real, which the hold-open/8s assertions need.
+    pinnedNow = await pinBootClock(page)
   })
 
   // Reproduces the exact cache key main.js builds for the boot POST
@@ -79,8 +90,8 @@ test.describe('SWR cache-first board (issue #141)', () => {
   }
 
   test('cache-first paint beats the network; revalidation swaps in silently', async ({ page }) => {
-    const date = getCurrentUTC8Date()
-    await seedCacheViaColdLoad(page)
+    const date = getCurrentUTC8Date(pinnedNow)
+    await seedCacheViaColdLoad(page, date)
 
     // Second load: hold the API response open long enough to prove the
     // board comes from the cache, not the (pending) fetch.
@@ -129,8 +140,8 @@ test.describe('SWR cache-first board (issue #141)', () => {
     // assertions eat into the default 10s test timeout, so give it headroom.
     test.slow()
 
-    const date = getCurrentUTC8Date()
-    await seedCacheViaColdLoad(page)
+    const date = getCurrentUTC8Date(pinnedNow)
+    await seedCacheViaColdLoad(page, date)
 
     await page.unroute(FLIGHT_API)
     await page.route(FLIGHT_API, (route) => route.abort())
@@ -151,8 +162,8 @@ test.describe('SWR cache-first board (issue #141)', () => {
   })
 
   test('seeds and honours the 30-minute window on the real cache entry', async ({ page }) => {
-    const date = getCurrentUTC8Date()
-    await seedCacheViaColdLoad(page)
+    const date = getCurrentUTC8Date(pinnedNow)
+    await seedCacheViaColdLoad(page, date)
 
     const key = expectedCacheKey(date)
     const entry = await page.evaluate((cacheKey) => {
@@ -165,12 +176,16 @@ test.describe('SWR cache-first board (issue #141)', () => {
 
     // Rewrite the entry as older than SWR_MAX_AGE_MS (30 min): online, the
     // board must fall back to the cold "loading" path instead of painting
-    // the stale entry.
-    await page.evaluate(([cacheKey, ts]) => {
+    // the stale entry. Age it relative to the PAGE's now (the pinned clock)
+    // by evaluating Date.now() inside the page — node's real Date.now() is
+    // not moved by the pin, so a node-side `Date.now() - 31 min` would land
+    // in the future of a page pinned to 11:00 and never read as stale
+    // (issue #186 pitfall).
+    await page.evaluate(([cacheKey, ageMs]) => {
       const raw = JSON.parse(localStorage.getItem(cacheKey))
-      raw.timestamp = ts
+      raw.timestamp = Date.now() - ageMs
       localStorage.setItem(cacheKey, JSON.stringify(raw))
-    }, [key, Date.now() - 31 * 60 * 1000])
+    }, [key, 31 * 60 * 1000])
 
     let reloadRequests = 0
     await page.unroute(FLIGHT_API)
@@ -192,8 +207,8 @@ test.describe('SWR cache-first board (issue #141)', () => {
   })
 
   test('pull-to-refresh force-refreshes: real POST even with fresh cache', async ({ page }) => {
-    const date = getCurrentUTC8Date()
-    await seedCacheViaColdLoad(page)
+    const date = getCurrentUTC8Date(pinnedNow)
+    await seedCacheViaColdLoad(page, date)
 
     let reloadRequests = 0
     await page.unroute(FLIGHT_API)
@@ -236,8 +251,8 @@ test.describe('SWR cache-first board (issue #141)', () => {
   })
 
   test('failed forced refresh keeps the board and shows the error on the strip (review 🟡)', async ({ page }) => {
-    const date = getCurrentUTC8Date()
-    await seedCacheViaColdLoad(page)
+    const date = getCurrentUTC8Date(pinnedNow)
+    await seedCacheViaColdLoad(page, date)
 
     // Boot revalidation succeeds; every later request (the forced one) aborts.
     let requestCount = 0
