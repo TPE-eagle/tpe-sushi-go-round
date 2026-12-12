@@ -320,13 +320,27 @@ export function matchFlights(flights, query, todayStr, contains = false) {
 }
 
 // Issue #189 — the codeshare number that made `flight` a hit, for the row's
-// "codeshare" note. Null when the row's own number explains the hit, or when
-// no codeshare number contains the query at all.
+// "codeshare" note. It follows the ranking (exact < prefix < contains, review
+// F1): the best-tier codeshare number, named only when it beats the row's own
+// number. Null when the own number explains the hit at the same or a better
+// tier, or when no codeshare number matches at all.
 export function codeshareMatchLabel(flight, query) {
     const queryDigits = flightDigits(normalizeFlightQuery(query));
     if (!queryDigits) return null;
-    if (flightDigits(flight.FlightNo).includes(queryDigits)) return null;
-    return codeshareNumbers(flight).find(({ digits }) => digits.includes(queryDigits))?.designator ?? null;
+    // The same tiers as rankFlightMatch, contains allowed: the row is on
+    // screen through one of these numbers, whichever ranked it.
+    const tierOf = (digits) => (digits === queryDigits ? 0
+        : digits.startsWith(queryDigits) ? 1
+            : (digits.includes(queryDigits) ? 2 : null));
+    let best = null;
+    for (const { designator, digits } of codeshareNumbers(flight)) {
+        const tier = tierOf(digits);
+        if (tier !== null && (best === null || tier < best.tier)) best = { tier, designator };
+    }
+    // The own number explains the hit as well or better: nothing to add.
+    const own = tierOf(flightDigits(flight.FlightNo));
+    if (own !== null && (best === null || own <= best.tier)) return null;
+    return best?.designator ?? null;
 }
 
 // Issue #189 — one store's search answer.
@@ -349,8 +363,13 @@ export function searchFlights(flights, query, todayStr, { now = new Date(), cuto
         hits: visible,
         // Numbers that merely CONTAIN the query — computed only when this
         // store has no direct match left, the one state in which
-        // pickSearchHits can ever use them.
-        contains: visible.length ? [] : keep(matchFlights(flights, query, todayStr, true)),
+        // pickSearchHits can ever use them — and never for a single digit
+        // (review F3): with no "7xx" left, "7" would list 20 arbitrary rows
+        // whose number merely happens to contain a 7. A one-digit query then
+        // gets the flown rows or the plain empty state.
+        contains: visible.length || flightDigits(normalizeFlightQuery(query)).length < 2
+            ? []
+            : keep(matchFlights(flights, query, todayStr, true)),
         // What the cutoff removed — reported only when no direct match
         // survived, because only then is it the whole reason today's answer
         // is not the usual one.

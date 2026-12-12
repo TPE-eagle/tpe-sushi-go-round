@@ -51,6 +51,8 @@ const FIXTURE = [
     row({ ACode: 'CI', AName: '中華航空', FlightNo: '123', AState: 'D', OTime: '23:55:00' }),
     row({ ACode: 'JX', AName: '星宇航空', FlightNo: '523', AState: 'D', OTime: '23:40:00' }),
     row({ ACode: 'CI', AName: '中華航空', FlightNo: '119', AState: 'D', OTime: '23:50:00' }), // contains 19 / 11
+    // another airline's number that already went (review F2)
+    row({ ACode: 'CI', AName: '中華航空', FlightNo: '178', OTime: '08:30:00' }),
     // tomorrow
     row({ FlightNo: '227', ODate: TOMORROW, OTime: '09:30:00' }),
     row({ FlightNo: '190', AState: 'D', ODate: TOMORROW, OTime: '07:30:00' }),
@@ -201,5 +203,24 @@ describe('quick-dial search render path (issue #189)', () => {
         } finally {
             document.querySelector('a[data-airline="BR"]')?.click()
         }
+    })
+
+    it('review F2 — under an airline pin, another airline’s number that already went still gets the note', () => {
+        document.querySelector('a[data-airline="BR"]').click()
+        try {
+            type('178') // CI178 arrived this morning; BR has no 178 at all
+            // Before: "No 178 today … Try another form" — for a flight that
+            // plainly existed. The note is the empty state, and since no
+            // airline has a 178 ahead there is no pin hint either.
+            expect(empty()).toBe('Flights starting with 178 have already arrived today.')
+            expect(note()).toBeNull()
+            expect(document.getElementById('search-show-all')).toBeNull()
+            expect(results().querySelectorAll('table')).toHaveLength(0)
+        } finally {
+            document.querySelector('a[data-airline="BR"]')?.click()
+        }
+        // Without the pin, the same data reads the same.
+        type('178')
+        expect(empty()).toBe('Flights starting with 178 have already arrived today.')
     })
 })

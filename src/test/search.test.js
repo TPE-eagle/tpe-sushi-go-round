@@ -296,6 +296,34 @@ describe('issue #189 — contains widening, codeshare numbers, searchFlights', (
             expect(codeshareMatchLabel(codeshareRow, '999')).toBeNull()
             expect(codeshareMatchLabel({ ACode: 'BR', FlightNo: '28' }, '6254')).toBeNull()
         })
+
+        it('follows the ranking (review F1): best-tier codeshare number, named only when it beats the own number', () => {
+            // Repro 1 — admitted through a codeshare PREFIX; the contains-only
+            // entry that happens to come first in the array must not be named.
+            const repro1 = {
+                ACode: 'BR', FlightNo: '99', sharing: [
+                    { ACode: 'CI', FlightNo: '1234', flightCode: 'CI1234' },
+                    { ACode: 'XX', FlightNo: '238', flightCode: 'XX238' },
+                ],
+            }
+            expect(codeshareMatchLabel(repro1, '23')).toBe('XX238')
+            expect(codeshareMatchLabel({ ...repro1, sharing: [...repro1.sharing].reverse() }, '23')).toBe('XX238')
+
+            // Repro 2 — ranked first through a codeshare EXACT match while the
+            // own number merely contains the query: that exact match is named.
+            const repro2 = { ACode: 'CI', FlightNo: '1234', ODate: TODAY, sharing: [{ ACode: 'TG', FlightNo: '23', flightCode: 'TG23' }] }
+            // …and it really is the exact tier that ranks the row (the own
+            // number alone would only be a contains hit, i.e. no hit here).
+            expect(codes(matchFlights([{ ACode: 'AA', FlightNo: '239', ODate: TODAY }, repro2], '23', TODAY))).toEqual(['CI1234', 'AA239'])
+            expect(codeshareMatchLabel(repro2, '23')).toBe('TG23')
+
+            // The own number explains the hit at the same tier: no note.
+            expect(codeshareMatchLabel({ ACode: 'BR', FlightNo: '23', sharing: [{ ACode: 'XX', FlightNo: '23', flightCode: 'XX23' }] }, '23')).toBeNull()
+            // The own number is the weaker match (prefix vs the codeshare's exact).
+            expect(codeshareMatchLabel({ ACode: 'BR', FlightNo: '238', sharing: [{ ACode: 'XX', FlightNo: '23', flightCode: 'XX23' }] }, '23')).toBe('XX23')
+            // The own number is the stronger match (prefix vs the codeshare's contains).
+            expect(codeshareMatchLabel({ ACode: 'BR', FlightNo: '238', sharing: [{ ACode: 'XX', FlightNo: '123', flightCode: 'XX123' }] }, '23')).toBeNull()
+        })
     })
 
     describe('searchFlights — one store, cutoff applied', () => {
@@ -346,6 +374,21 @@ describe('issue #189 — contains widening, codeshare numbers, searchFlights', (
 
         it('genuinely absent on this day: nothing hit, nothing flown', () => {
             expect(today(wide, '999')).toEqual({ hits: [], contains: [], flown: [] })
+        })
+
+        it('a single digit never widens (review F3): it gets the flown rows or nothing', () => {
+            // No number in this store starts with 3, but all three contain one
+            // (two of them still ahead).
+            const three = today(all23xFlown, '3')
+            expect(three.hits).toEqual([])
+            expect(three.contains).toEqual([])
+            // A prefix match that already went is still reported for a single
+            // digit — that is the explanation the note needs.
+            const two = today(all23xFlown, '2')
+            expect(codes(two.flown)).toEqual(['BR238'])
+            expect(two.contains).toEqual([])
+            // Two digits widen as before.
+            expect(codes(today(all23xFlown, '23').contains)).toEqual(['CI123', 'JX523'])
         })
 
         it('cutoff off (tomorrow): every direct match shows, nothing is "flown", contains rows still offered', () => {
