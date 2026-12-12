@@ -418,7 +418,7 @@ const translations = {
             "countBoth": "{a} arrival(s), {d} departure(s)",
             "noMatch": "No {query} today ({date}). Search covers today's flights only.",
             "noMatchWithTomorrow": "No match today or tomorrow.",
-            "noMatchHint": "Try another form, e.g. digits only.",
+            "noMatchHint": " Try another form, e.g. digits only.",
             "flownArrived": "Flights starting with {query} have already arrived today.",
             "flownDeparted": "Flights starting with {query} have already departed today.",
             "flownBoth": "Flights starting with {query} have already arrived or departed today.",
@@ -2461,9 +2461,9 @@ function filterFlightByNumber(flightNumber, ACode) {
 // ---------------------------------------------------------------------------
 
 // The matching helpers live in src/utils/flightUtils.js (mirrored here per
-// the dual-copy rule; src/test/search.test.js keeps the copies identical):
+// the dual-copy rule; src/test/main-inline-sync.test.js fails on drift):
 // normalizeFlightQuery, flightDigits, codeshareNumbers, rankFlightMatch,
-// matchFlights, codeshareMatchLabel, searchFlights.
+// matchFlights, codeshareMatchLabel, searchFlights, pickSearchHits.
 function normalizeFlightQuery(query) {
     return String(query ?? '')
         .normalize('NFKC')
@@ -2882,7 +2882,8 @@ function renderSearchResults() {
             const emptyText = flownNote || [
                 tomorrowLoaded ? t.search.noMatchWithTomorrow : t.search.noMatch,
                 t.search.noMatchHint,
-            ].map(text => text.replace('{query}', normalized).replace('{date}', today)).join(' ');
+            // The hint carries its own leading space where the language needs one.
+            ].map(text => text.replace('{query}', normalized).replace('{date}', today)).join('');
             html += `<div class="search-empty">${escapeHtml(emptyText)}</div>`;
             emptyStateShown = true;
         }

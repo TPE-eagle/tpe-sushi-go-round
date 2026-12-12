@@ -1523,13 +1523,15 @@ tr.row-cancelled td {
  * number, not its own. Small muted line under the flight number (the first
  * cell is 600-weight); same 70/30 mix as the status line, which clears the
  * 4.5:1 floor on all four theme/backdrop pairs (see the return-gate table
- * above). */
+ * above). Deliberately NOT nowrap, unlike the chips: "Codeshare TG6254" is
+ * the longest thing the flight column has ever held, and at <=768px it must
+ * be allowed to wrap onto its own second line rather than widen the column
+ * and squeeze the other four. */
 .codeshare-note {
   display: block;
   width: fit-content;
   font-size: 0.75rem;
   font-weight: 400;
-  white-space: nowrap;
   color: color-mix(in srgb, var(--text-color) 70%, var(--background-color));
 }
 
