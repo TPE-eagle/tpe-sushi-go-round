@@ -60,10 +60,30 @@ function logLeg(label, { status, body, networkError }) {
       }
       const typeLine = [...typesByKey.entries()].map(([k, types]) => `${k}:${[...types].join('|')}`).join(', ');
       console.log(`[probe] ${label} types (sampled indices ${idxs.join(', ')}): ${typeLine}`);
+      try {
+        logSharing(label, data);
+      } catch {
+        console.log(`[probe] ${label} sharing: not measurable this run`);
+      }
     } catch {
       console.log(`[probe] ${label} records: (JSON.parse failed)`);
     }
   }
+}
+
+// Issue #189 — codeshare evidence. The quick-dial search reads `sharing` for
+// codeshare flight numbers, and the sampled-types line above only ever showed
+// the CONTAINER (`sharing:array`) — what an ENTRY looks like had never been
+// observed live. Log-only like the rest of this file: how many rows carry a
+// non-empty `sharing`, the entry types, and the first few raw values next to
+// their own flight number. Never fails this job.
+function logSharing(label, data) {
+  const nonEmpty = data.filter((r) => Array.isArray(r?.sharing) && r.sharing.length > 0);
+  const containers = [...new Set(data.map((r) => typeOf(r?.sharing)))];
+  const entryTypes = [...new Set(nonEmpty.flatMap((r) => r.sharing.map(typeOf)))];
+  const samples = nonEmpty.slice(0, 5).map((r) => `${r.ACode}${r.FlightNo}=${JSON.stringify(r.sharing)}`);
+  console.log(`[probe] ${label} sharing: container=${containers.join('|')} nonEmptyRows=${nonEmpty.length} entryTypes=${entryTypes.join('|') || '(none)'}`);
+  console.log(`[probe] ${label} sharing samples: ${samples.join(' ; ') || '(none)'}`);
 }
 
 const { arrivals, departures } = await probeFlightApiPair(getTaiwanDate());
