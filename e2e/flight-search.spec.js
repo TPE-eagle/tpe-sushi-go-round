@@ -138,7 +138,10 @@ test.describe('Quick-dial flight search', () => {
     await expect(page.locator('#search-results table').last()).toContainText(/Cancelled|已取消/)
   })
 
-  test('the search state survives a reload (visibilitychange path)', async ({ page }) => {
+  // Issue #190 — a return to the tab no longer reloads (that path is
+  // e2e/visibility-refresh.spec.js); the sessionStorage restore still covers
+  // a manual reload.
+  test('the search state survives a manual reload', async ({ page }) => {
     await openSearch(page)
     await searchFor(page, '35')
 

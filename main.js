@@ -47,10 +47,14 @@ const SWR_STALE_DISMISS_MS = 8000;
 // pull-to-refresh still force the network). Gate changes on a coarser
 // granularity than this, and the API round trip costs 3.4s+ (measured).
 const SWR_TOGGLE_SKIP_MS = 2 * 60 * 1000;
+// Issue #190 — a return to the tab refreshes in place after this debounce,
+// so rapid tab flips collapse into one request (the same delay the old
+// reload had).
+const VISIBILITY_REFRESH_DEBOUNCE_MS = 1000;
 const THEME_COOKIE_NAME = 'theme';
 // Issue #130 follow-up — the window selection is cookie-persisted (owner
 // decision 2026-09-05, superseding #88's in-memory-only D3) so it survives
-// the visibilitychange auto-reload, like every other setting.
+// a reload, like every other setting.
 const FORWARD_HOURS_COOKIE_NAME = 'ForwardHours';
 const LANGUAGE_COOKIE_NAME = 'lang';
 // Issue #182 — the board's sort choice per flight mode, one string for both
@@ -172,6 +176,14 @@ let searchAutoCloseArmed = false;
 // resolved fetch). A failed forced refresh checks this to keep the
 // previous paint on screen instead of blanking it with an error.
 let boardHasData = false;
+// Issue #190 — when the data on screen was obtained: the cache entry's
+// timestamp for a cache paint, the landing time of a resolved fetch. Lets a
+// return-to-tab refresh that fails label the age of what stays up, whatever
+// the cache holds (its key rolls over at UTC+8 midnight; localStorage may
+// be unavailable).
+let boardDataAt = null;
+// Issue #190 — pending return-to-tab refresh (the debounce above).
+let visibilityRefreshTimer = null;
 // Issue #141 — current SWR indicator state ({ kind: 'updating' } while a
 // background revalidation runs, { kind: 'stale', timestamp } when the
 // revalidation failed and the board is showing cached data, { kind: 'error'
@@ -199,7 +211,7 @@ let nextDayFetchToken = 0;
 // errored): search stays today-only, no auto-retry (the next fetchData()
 // cycle naturally retries while the gate is open). Reset on each attempt.
 let nextDayUnavailable = false;
-// sessionStorage key for { open, q } — survives the visibilitychange reload;
+// sessionStorage key for { open, q } — survives a manual reload;
 // per-tab and session-scoped, deliberately NOT a cookie (issue #130 D3).
 const SEARCH_SESSION_KEY = 'tpe_flight_search';
 // Per-direction display cap: a one-digit query could otherwise put hundreds
@@ -1254,8 +1266,20 @@ async function fetchFlightDataPost(postData, acceptLanguageHeader) {
 // Issue #141 — fetchData({ forceRefresh: true }) is the pull-to-refresh
 // path: it skips the cache-first paint entirely and never blanks the board;
 // on failure the previous paint stays up with the error on the status line.
+// Issue #190 — fetchData({ background: true }) is the return-to-tab path.
+// It shares the forced contract (always the network, never a cache paint,
+// never a blank board) but treats what is on screen as the user's working
+// state, not a surface being refreshed: the "updating" indicator shows while
+// the request is in flight, the swap replays no pop-up animation and keeps
+// the scroll offset, a failure labels the age of the data that stays up
+// (auto-dismissing) instead of raising an error, and an open search is
+// neither closed (#166 arms on pull-to-refresh only) nor blanked into its
+// "loading" line — its results simply re-render when the new data lands.
 function fetchData(options = {}) {
     const forceRefresh = options?.forceRefresh === true;
+    const background = options?.background === true;
+    // Both paths bypass the cache-first paint and never blank the board.
+    const forced = forceRefresh || background;
     const allowFreshCacheSkip = options?.allowFreshCacheSkip === true;
     setSwrStatus(null);
     // Issue #166 — pull-to-refresh is a refresh: let an empty search result
@@ -1346,19 +1370,20 @@ function fetchData(options = {}) {
     // midnight rollover (a new day means a new key and a cold load).
     const cacheKey = `flight_data_${JSON.stringify(postData)}`;
     const cacheable = swrCacheEnabled();
-    const cachedData = cacheable && !forceRefresh ? getCachedFlightData(cacheKey) : null;
+    const cachedData = cacheable && !forced ? getCachedFlightData(cacheKey) : null;
 
     // Issue #145 — A↔D toggle fast path: a cache younger than
     // SWR_TOGGLE_SKIP_MS renders directly with no network at all (not even
     // a background revalidation, and — because the side-fetch kicks below
     // sit after this gate — no pairing/next-day requests either). Owner
     // decision: gate changes on a coarser granularity than 2 min, and every
-    // other trigger (visibilitychange reload, online event, pull-to-refresh)
+    // other trigger (return to the tab — issue #190, in place — online event,
+    // pull-to-refresh)
     // still forces the network. Placed before the SWR paint: the fast path
     // shows no indicator at all.
     if (allowFreshCacheSkip && cacheable && isOnline() && cachedData
         && (Date.now() - cachedData.timestamp) <= SWR_TOGGLE_SKIP_MS) {
-        processFetchedData(cachedData.data);
+        processFetchedData(cachedData.data, { fetchedAt: cachedData.timestamp });
         mainDataReadyForToken = requestToken;
         return;
     }
@@ -1377,7 +1402,7 @@ function fetchData(options = {}) {
 
     const paintedFromCache = shouldPaintFromCache(cachedData, Date.now(), isOnline(), forceRefresh);
     if (paintedFromCache) {
-        processFetchedData(cachedData.data, { animate: true });
+        processFetchedData(cachedData.data, { animate: true, fetchedAt: cachedData.timestamp });
         mainDataReadyForToken = requestToken;
         if (!isOnline()) {
             updateOfflineBanner(cachedData.timestamp);
@@ -1388,7 +1413,7 @@ function fetchData(options = {}) {
         setSwrStatus({ kind: 'updating' });
     }
 
-    if (!paintedFromCache && !forceRefresh) {
+    if (!paintedFromCache && !forced) {
         // Cold load with nothing usable to paint — the previous unconditional
         // behaviour: blank the three filter rows and show the loading state.
         document.getElementById('airlineButtons').innerHTML = '';
@@ -1405,6 +1430,13 @@ function fetchData(options = {}) {
         `;
     }
 
+    // Issue #190 — the return-to-tab refresh replaces the board under the
+    // user: say so while the request is in flight. (#swr-status is an
+    // overlay capsule — it never shifts the page.)
+    if (background && boardHasData) {
+        setSwrStatus({ kind: 'updating' });
+    }
+
     const acceptLanguageHeader = currentLanguage === 'zh'
         ? 'zh-TW,zh;q=0.9'
         : currentLanguage === 'jp'
@@ -1415,10 +1447,11 @@ function fetchData(options = {}) {
         // Store for the next SWR paint / offline fallback. Kept
         // unconditional (issue #39): a superseded response is still valid
         // data for the cache, even though it must not render below.
+        const landedAt = Date.now();
         if (cacheable) {
             setCachedFlightData(cacheKey, {
                 data: data,
-                timestamp: Date.now()
+                timestamp: landedAt
             });
         }
 
@@ -1428,9 +1461,14 @@ function fetchData(options = {}) {
         if (mainRequestToken !== mainFetchToken) return;
 
         hideOfflineBanner();
+        // Issue #190 — a re-render that momentarily shrinks the document (a
+        // forced layout while #output is being rewritten) must not send the
+        // user back to the top: restore the offset the swap started from.
+        const scrollY = window.scrollY;
         // Issue #141 — a background swap over an already-painted board
         // skips the pop-up animation (the paint never left).
-        processFetchedData(data, { animate: !paintedFromCache });
+        processFetchedData(data, { animate: !paintedFromCache && !background, fetchedAt: landedAt });
+        if (background && window.scrollY !== scrollY) window.scrollTo(0, scrollY);
         mainDataReadyForToken = requestToken;
         setSwrStatus(null);
     })
@@ -1448,6 +1486,17 @@ function fetchData(options = {}) {
         if (paintedFromCache) {
             setSwrStatus({ kind: 'stale', timestamp: cachedData.timestamp });
             if (!isOnline()) updateOfflineBanner(cachedData.timestamp);
+            return;
+        }
+
+        // Issue #190 — the return-to-tab refresh failed (fetch error or the
+        // 15s abort) behind a board that is already up: keep it and label
+        // its age. The label auto-dismisses (#149) — the user came back to
+        // look at flights, not at an error — and offline adds the banner, as
+        // a failed revalidation does.
+        if (background && boardHasData) {
+            setSwrStatus({ kind: 'stale', timestamp: boardDataAt ?? Date.now() });
+            if (!isOnline()) updateOfflineBanner(boardDataAt);
             return;
         }
 
@@ -1838,7 +1887,7 @@ function isCancelledFlight(flight) {
 // rendered table: a cache-first paint plays it, but a background swap over
 // an already-painted board skips it (the table is already on screen — a
 // flash would read as flicker, not feedback).
-function processFetchedData(data, { animate = true } = {}) {
+function processFetchedData(data, { animate = true, fetchedAt = Date.now() } = {}) {
     data.sort((a, b) => {
         if (a.ACode < b.ACode) return -1;
         if (a.ACode > b.ACode) return 1;
@@ -1895,6 +1944,9 @@ function processFetchedData(data, { animate = true } = {}) {
     // Issue #141 — the board now holds rendered flight data (cache paint or
     // a resolved fetch); a failed forced refresh keeps it on screen.
     boardHasData = true;
+    // Issue #190 — and this is how old it is (callers that painted from the
+    // cache pass the entry's own timestamp).
+    boardDataAt = fetchedAt;
 
     const outputTable = document.querySelector('#output table');
     if (outputTable && animate) {
@@ -2374,7 +2426,7 @@ function cycleTimeWindow() {
     const idx = FORWARD_HOURS_OPTIONS.indexOf(currentForwardHours);
     currentForwardHours = FORWARD_HOURS_OPTIONS[(idx + 1) % FORWARD_HOURS_OPTIONS.length];
     // Issue #130 follow-up — cookie-persisted (owner decision), 400-day
-    // sliding like every other setting; survives the visibilitychange reload.
+    // sliding like every other setting; survives a reload.
     setCookie(FORWARD_HOURS_COOKIE_NAME, String(currentForwardHours), 400);
 
     updateTimeWindowButton();
@@ -2589,7 +2641,8 @@ function setSearchSession() {
     } catch { /* sessionStorage unavailable (privacy mode) — search still works */ }
 }
 
-// Restores { open, q } after the visibilitychange reload. Called between
+// Restores { open, q } after a reload (a return to the tab no longer is
+// one — issue #190 — so the in-memory state simply carries on). Called between
 // setupEventListeners() and detectLanguage(): the DOM exists, the mode is
 // still A, and the open flag is set BEFORE fetchData decides whether to
 // start the departures store fetch. Deliberately does NOT render results —
@@ -3238,14 +3291,28 @@ function setupEventListeners() {
         handleViewportChange();
     });
 
+    // Issue #190 — returning to the tab refreshes IN PLACE. This used to be
+    // window.location.reload(): the whole app rebooted, which dropped the
+    // A/D mode and the scroll position and flashed the loading state over
+    // whatever the user was looking at. Now the board stays exactly as it
+    // is and fetchData({ background: true }) fetches behind the "updating"
+    // indicator and swaps the new data in when it lands; a failure leaves it
+    // up with its age. Nothing here touches the boot default — a manual
+    // reload or a fresh open still starts on arrivals (initApp).
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-            // Debounce reload to avoid excessive refreshes
-            clearTimeout(window.reloadTimeout);
-            window.reloadTimeout = setTimeout(() => {
-                window.location.reload();
-            }, 1000);
+        if (document.visibilityState !== 'visible') {
+            // Left again before the debounce fired: nothing is on screen to
+            // refresh.
+            clearTimeout(visibilityRefreshTimer);
+            visibilityRefreshTimer = null;
+            return;
         }
+        // Debounce so rapid tab flips collapse into one request.
+        clearTimeout(visibilityRefreshTimer);
+        visibilityRefreshTimer = setTimeout(() => {
+            visibilityRefreshTimer = null;
+            fetchData({ background: true });
+        }, VISIBILITY_REFRESH_DEBOUNCE_MS);
     });
 
     // Listen for keyboard events to allow keyboard users to toggle theme with Enter or Space
@@ -3517,7 +3584,7 @@ function initApp() {
     // Issue #130 — restore { open, q } AFTER the listeners exist and BEFORE
     // detectLanguage() (which triggers the first fetch): state only, no
     // render — renderFilteredView's hook paints the results when the data
-    // lands. The visibilitychange reload re-enters through this same path.
+    // lands. A reload re-enters through this same path.
     // Issue #130 follow-up — the window selection is cookie-persisted
     // (owner decision, superseding #88's in-memory D3): restore before the
     // first fetch so the boot board and the footer Range line match the
