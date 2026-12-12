@@ -218,14 +218,155 @@ export function filterByPlaneType(flights, family) {
 // Issue #130 — quick-dial flight-number search. Mirrored inline in main.js
 // (same dual-copy convention as the functions above).
 
-// Normalize user input: owner decision (issue #130) is digits-only quick
-// dial - NFKC folds full-width IME forms, then everything that is not a
-// digit is stripped. Letters are ignored entirely ("BR178" searches "178");
-// the airline pin does the carrier scoping.
+// Normalize user input (issue #130): digits-only quick dial — NFKC folds
+// full-width IME forms, then everything that is not a digit is stripped.
+// Letters and separators are ignored entirely ("BR178", "br 178" and
+// "BR-178" all search "178"; issue #189 keeps this and just says so); the
+// airline pin does the carrier scoping.
 export function normalizeFlightQuery(query) {
     return String(query ?? '')
         .normalize('NFKC')
         .replace(/[^0-9]/g, '');
+}
+
+// Digits of one flight number, leading zeros stripped ("BR0178" -> "178").
+export function flightDigits(value) {
+    const m = String(value ?? '').match(/\d+/);
+    return (m ? m[0] : '').replace(/^0+/, '');
+}
+
+// Issue #189 — the codeshare numbers a row carries in the API's `sharing`
+// field. Live shape (PR probe, 2026-12-12: an array of objects, populated on
+// roughly half of the operating-day rows):
+//   [{ ACode: "HX", AName: "香港航空", FlightNo: "1836", flightCode: "HX1836", check: false }]
+// Only well-formed designators come back (2-3 alphanumeric airline code,
+// 1-4 digits, optional letter suffix), canonical uppercase. Anything else in
+// the field is ignored rather than guessed at; a missing or non-array field
+// is simply "no codeshare". Future-day payloads carry separate rows per
+// marketing carrier and an empty `sharing` (issue #67) — nothing to read.
+export function codeshareNumbers(flight) {
+    const raw = flight?.sharing;
+    if (!Array.isArray(raw)) return [];
+    const numbers = [];
+    for (const entry of raw) {
+        // FlightNo is the digits (an airline code may itself end in a digit
+        // — B7178 is B7 + 178 — so they cannot be re-derived from the
+        // designator); flightCode is the display form.
+        const digits = flightDigits(entry?.FlightNo);
+        const designator = String(entry?.flightCode || `${entry?.ACode ?? ''}${entry?.FlightNo ?? ''}`)
+            .trim()
+            .toUpperCase()
+            .replace(/\s+/g, '');
+        if (digits.length <= 4 && /^[A-Z0-9]{2,3}\d{1,4}[A-Z]?$/.test(designator) && designator.includes(digits)) {
+            numbers.push({ designator, digits });
+        }
+    }
+    return numbers;
+}
+
+// Issue #189 — how one row ranks against the query digits. 0 = a number on
+// the row equals the query, 1 = starts with it, 2 = merely contains it (only
+// when `contains` is on), null = no match. "A number on the row" is its own
+// FlightNo or any codeshare number.
+function rankFlightMatch(flight, queryDigits, contains) {
+    const tierOf = (digits) => (digits === queryDigits ? 0
+        : digits.startsWith(queryDigits) ? 1
+            : (contains && digits.includes(queryDigits) ? 2 : null));
+    const own = tierOf(flightDigits(flight.FlightNo));
+    let shared = null;
+    for (const { digits } of codeshareNumbers(flight)) {
+        const tier = tierOf(digits);
+        if (tier !== null && (shared === null || tier < shared)) shared = tier;
+    }
+    if (own === null) return shared;
+    if (shared === null) return own;
+    return Math.min(own, shared);
+}
+
+// Match the full-day search store against a raw query string.
+//
+// Rules (issue #130):
+// - digit PREFIX match with leading zeros stripped; exact matches sort
+//   FIRST, so a fully typed flight number always surfaces above vague hits
+//   and the caller's display cap can never hide it;
+// - rows from another operating day are excluded (full-day pulls may carry
+//   them - see returnleg.test.js);
+// - cancelled rows are NOT dropped here - the presentation layer flags them.
+//
+// Issue #189:
+// - codeshare numbers (`sharing`) match exactly like the row's own number;
+// - `contains` also admits rows whose number merely CONTAINS the query,
+//   ranked after every exact/prefix hit. Off by default — the caller widens
+//   only when the narrow match is empty (see searchFlights).
+//
+// Returns every match sorted; the caller applies the display cap.
+export function matchFlights(flights, query, todayStr, contains = false) {
+    const queryDigits = flightDigits(normalizeFlightQuery(query));
+    if (!queryDigits) return []; // empty or all zeros — nothing usable
+
+    const rankOf = (flight) => rankFlightMatch(flight, queryDigits, contains);
+
+    return flights
+        .filter(flight => flight.ODate === todayStr)
+        .filter(flight => rankOf(flight) !== null)
+        .sort((a, b) => {
+            // Exact hits (a number equals the query) float above prefix
+            // matches, which float above mere "contains" matches.
+            const diff = rankOf(a) - rankOf(b);
+            if (diff !== 0) return diff;
+            if (a.ACode !== b.ACode) return a.ACode < b.ACode ? -1 : 1;
+            return (parseInt(flightDigits(a.FlightNo), 10) || 0) - (parseInt(flightDigits(b.FlightNo), 10) || 0);
+        });
+}
+
+// Issue #189 — the codeshare number that made `flight` a hit, for the row's
+// "codeshare" note. Null when the row's own number explains the hit, or when
+// no codeshare number contains the query at all.
+export function codeshareMatchLabel(flight, query) {
+    const queryDigits = flightDigits(normalizeFlightQuery(query));
+    if (!queryDigits) return null;
+    if (flightDigits(flight.FlightNo).includes(queryDigits)) return null;
+    return codeshareNumbers(flight).find(({ digits }) => digits.includes(queryDigits))?.designator ?? null;
+}
+
+// Issue #189 — one store's search answer.
+//
+// hits: the exact/prefix matches that have not passed the cutoff (all of
+//   them when `cutoff` is off).
+// contains: rows whose number merely CONTAINS the query, cutoff-bound.
+//   pickSearchHits shows them only when no store has a direct match left —
+//   "narrow wins" keeps a short query from suddenly listing every number
+//   with those digits in the middle.
+// flown: the exact/prefix matches the cutoff removed — a familiar number
+//   that shows nothing is almost always a flight that already went. Reported
+//   only when no direct match survived; always empty with `cutoff` off.
+export function searchFlights(flights, query, todayStr, { now = new Date(), cutoff = true } = {}) {
+    const keep = (rows) => (cutoff ? filterFutureFlights(rows, now) : rows);
+    const direct = matchFlights(flights, query, todayStr);
+    const visible = keep(direct);
+    return {
+        // Exact/prefix matches still ahead (all of them when `cutoff` is off).
+        hits: visible,
+        // Numbers that merely CONTAIN the query — computed only when this
+        // store has no direct match left, the one state in which
+        // pickSearchHits can ever use them.
+        contains: visible.length ? [] : keep(matchFlights(flights, query, todayStr, true)),
+        // What the cutoff removed — reported only when no direct match
+        // survived, because only then is it the whole reason today's answer
+        // is not the usual one.
+        flown: cutoff && !visible.length ? direct : [],
+    };
+}
+
+// Issue #189 — the rows to show for one query across the loaded stores: the
+// exact/prefix matches, or — only when NO store has one left — the numbers
+// that merely contain the query. One mode per query: a prefix hit anywhere
+// keeps the whole result narrow, so widened rows can neither crowd out nor
+// outrank the usual ones. Each store keeps its own block (today, then
+// tomorrow) and its own order.
+export function pickSearchHits(searches) {
+    const widened = searches.every(search => search.hits.length === 0);
+    return searches.flatMap(search => (widened ? search.contains : search.hits));
 }
 
 // Issue #160 — search cutoff. The board filters by a forward time window
@@ -265,40 +406,6 @@ export function filterFutureFlights(flights, now = new Date()) {
         return effective < windowStartForMode(flight.AState, now);
     };
     return flights.filter(flight => !isBeforeWindowStart(flight));
-}
-
-// Match the full-day search store against a raw query string.
-//
-// Rules (issue #130):
-// - digit PREFIX match with leading zeros stripped; exact matches sort
-//   FIRST, so a fully typed flight number always surfaces above vague hits
-//   and the caller's display cap can never hide it;
-// - rows from another operating day are excluded (full-day pulls may carry
-//   them - see returnleg.test.js);
-// - cancelled rows are NOT dropped here - the presentation layer flags them.
-//
-// Returns every match sorted; the caller applies the display cap.
-export function matchFlights(flights, query, todayStr) {
-    const q = normalizeFlightQuery(query);
-    if (!q) return [];
-    const queryDigits = q.replace(/^0+/, '');
-    if (!queryDigits) return []; // all zeros - nothing usable
-
-    const digitsOf = (flight) => {
-        const m = String(flight.FlightNo ?? '').match(/\d+/);
-        return (m ? m[0] : '').replace(/^0+/, '');
-    };
-
-    return flights
-        .filter(flight => flight.ODate === todayStr)
-        .filter(flight => digitsOf(flight).startsWith(queryDigits))
-        .sort((a, b) => {
-            const score = (flight) => (digitsOf(flight) === queryDigits ? 0 : 1);
-            const diff = score(a) - score(b);
-            if (diff !== 0) return diff;
-            if (a.ACode !== b.ACode) return a.ACode < b.ACode ? -1 : 1;
-            return (parseInt(digitsOf(a), 10) || 0) - (parseInt(digitsOf(b), 10) || 0);
-        });
 }
 
 /**

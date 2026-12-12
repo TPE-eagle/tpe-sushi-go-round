@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest'
-import { normalizeFlightQuery, matchFlights, filterFutureFlights } from '../utils/flightUtils.js'
+import {
+    normalizeFlightQuery, matchFlights, filterFutureFlights,
+    flightDigits, codeshareNumbers, codeshareMatchLabel, searchFlights, pickSearchHits,
+} from '../utils/flightUtils.js'
 
 const TODAY = '2026/09/05'
 const YESTERDAY = '2026/09/04'
@@ -22,6 +25,9 @@ describe('normalizeFlightQuery (digits-only quick dial)', () => {
         expect(normalizeFlightQuery('BR178')).toBe('178')
         expect(normalizeFlightQuery('br-178')).toBe('178')
         expect(normalizeFlightQuery(' br 178 ')).toBe('178')
+        // Issue #189 — the three forms the acceptance list names.
+        expect(normalizeFlightQuery('178')).toBe(normalizeFlightQuery('BR178'))
+        expect(normalizeFlightQuery('178')).toBe(normalizeFlightQuery('br 178'))
     })
 
     it('folds full-width IME digits via NFKC', () => {
@@ -158,5 +164,244 @@ describe('filterFutureFlights (search cutoff at windowStart)', () => {
         const farFuture = new Date(Date.now() + 365 * 86400 * 1000)
         const dateStr = new Date(farFuture.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '/')
         expect(filterFutureFlights([mk({ ODate: dateStr, OTime: '23:59:00' })])).toHaveLength(1)
+    })
+})
+
+// ---------------------------------------------------------------------------
+// Issue #189 — looser matching, codeshare numbers, and one store's answer.
+// A local fixture: the shared `store` above is load-bearing for the exact
+// result lists of the issue #130 tests.
+// ---------------------------------------------------------------------------
+describe('issue #189 — contains widening, codeshare numbers, searchFlights', () => {
+    const wide = [
+        { ACode: 'BR', FlightNo: '238', AState: 'A', ODate: TODAY, OTime: '08:00:00' },
+        { ACode: 'BR', FlightNo: '231', AState: 'A', ODate: TODAY, OTime: '23:50:00' },
+        { ACode: 'CI', FlightNo: '123', AState: 'D', ODate: TODAY, OTime: '23:55:00' },
+        { ACode: 'JX', FlightNo: '523', AState: 'D', ODate: TODAY, OTime: '23:40:00' },
+    ]
+    const codes = (rows) => rows.map(f => `${f.ACode}${f.FlightNo}`)
+
+    // The live `sharing` shape (PR #191's probe run, 2026-12-12): an array of
+    // objects on the OPERATING carrier's row.
+    const codeshareRow = {
+        ACode: 'BR', FlightNo: '28', AState: 'D', ODate: TODAY, OTime: '23:30:00',
+        sharing: [
+            { ACode: 'TG', AName: '泰國航空', FlightNo: '6254', flightCode: 'TG6254', check: false },
+            { ACode: 'AV', AName: '哥倫比亞', FlightNo: '4507', flightCode: 'AV4507', check: false },
+        ],
+    }
+
+    describe('flightDigits', () => {
+        it('takes the first digit run and strips leading zeros', () => {
+            expect(flightDigits('178')).toBe('178')
+            expect(flightDigits('035')).toBe('35')
+            expect(flightDigits('TG6254')).toBe('6254')
+            expect(flightDigits('TG')).toBe('')
+            expect(flightDigits(null)).toBe('')
+        })
+    })
+
+    describe('codeshareNumbers', () => {
+        it('reads the live object shape from `flightCode`, falling back to ACode + FlightNo', () => {
+            const designators = (flight) => codeshareNumbers(flight).map(n => n.designator)
+            expect(designators(codeshareRow)).toEqual(['TG6254', 'AV4507'])
+            expect(codeshareNumbers(codeshareRow).map(n => n.digits)).toEqual(['6254', '4507'])
+            expect(designators({ sharing: [{ ACode: 'QF', FlightNo: '8729', check: false }] })).toEqual(['QF8729'])
+            // Canonical form: case and inner whitespace do not matter.
+            expect(designators({ sharing: [{ flightCode: 'kl 4990 ' }] })).toEqual(['KL4990'])
+            // B7-style code: the digits come from FlightNo, never re-derived from B7178.
+            expect(codeshareNumbers({ sharing: [{ ACode: 'B7', FlightNo: '178', flightCode: 'B7178' }] }))
+                .toEqual([{ designator: 'B7178', digits: '178' }])
+        })
+
+        it('a missing or non-array field is simply "no codeshare"', () => {
+            expect(codeshareNumbers({})).toEqual([])
+            expect(codeshareNumbers({ sharing: null })).toEqual([])
+            expect(codeshareNumbers({ sharing: 'TG6254' })).toEqual([])
+            expect(codeshareNumbers(null)).toEqual([])
+        })
+
+        it('ignores entries that are not a well-formed flight designator — never guessed at', () => {
+            const odd = {
+                sharing: [
+                    null,
+                    'PG4911', // the string form is NOT the live shape — not guessed at
+                    42,
+                    { flightCode: 'not a flight' },
+                    { ACode: 'TG', FlightNo: '12345', flightCode: 'TG12345' }, // 5 digits
+                    { ACode: 'TG', FlightNo: '6254', flightCode: 'AV9999' }, // designator disagrees with FlightNo
+                    { flightCode: 'TG' }, // no digits
+                    { AName: '泰國航空' },
+                ],
+            }
+            expect(codeshareNumbers(odd)).toEqual([])
+        })
+    })
+
+    describe('matchFlights — contains widening is opt-in and ranked last', () => {
+        it('default mode is still prefix-only', () => {
+            expect(codes(matchFlights(wide, '23', TODAY))).toEqual(['BR231', 'BR238'])
+            // "23" sits inside 123 / 523 — not a prefix, so not a hit.
+            expect(codes(matchFlights(wide, '23', TODAY))).not.toContain('CI123')
+        })
+
+        it('contains mode appends the numbers that merely contain the query', () => {
+            expect(codes(matchFlights(wide, '23', TODAY, true))).toEqual(['BR231', 'BR238', 'CI123', 'JX523'])
+        })
+
+        it('ranks exact above prefix above contains', () => {
+            // 238 is exact, 23 is its prefix partner, 123 merely contains 38.
+            const ranked = codes(matchFlights([...wide, { ACode: 'CI', FlightNo: '38', AState: 'A', ODate: TODAY, OTime: '23:00:00' }], '38', TODAY, true))
+            expect(ranked).toEqual(['CI38', 'BR238'])
+        })
+
+        it('the other-day exclusion and the cancelled retention are unchanged', () => {
+            const cancelledContains = { ACode: 'CI', FlightNo: '777', AState: 'A', ODate: TODAY, OTime: '23:00:00', Memo: '取消' }
+            expect(codes(matchFlights([...wide, cancelledContains], '77', TODAY, true))).toEqual(['CI777'])
+            const yesterday = { ACode: 'CI', FlightNo: '1234', AState: 'A', ODate: YESTERDAY, OTime: '23:00:00' }
+            expect(codes(matchFlights([...wide, yesterday], '23', TODAY, true))).toEqual(['BR231', 'BR238', 'CI123', 'JX523'])
+        })
+    })
+
+    describe('matchFlights — codeshare numbers', () => {
+        it('a full codeshare number finds the operating flight (exact tier)', () => {
+            expect(codes(matchFlights([codeshareRow], '6254', TODAY))).toEqual(['BR28'])
+            expect(codes(matchFlights([codeshareRow], 'BR6254', TODAY))).toEqual(['BR28'])
+        })
+
+        it('a codeshare prefix works too; contains still needs the widening', () => {
+            expect(codes(matchFlights([codeshareRow], '450', TODAY))).toEqual(['BR28'])
+            expect(codes(matchFlights([codeshareRow], '507', TODAY))).toEqual([])
+            expect(codes(matchFlights([codeshareRow], '507', TODAY, true))).toEqual(['BR28'])
+        })
+
+        it('a codeshare exact match ranks with own-number exact matches', () => {
+            const own = { ACode: 'CI', FlightNo: '6254', AState: 'A', ODate: TODAY, OTime: '23:00:00' }
+            const prefixPartner = { ACode: 'JX', FlightNo: '6254' + '0', AState: 'A', ODate: TODAY, OTime: '23:00:00' }
+            // Both exact hits tie on tier and sort by airline code; the prefix hit trails.
+            expect(codes(matchFlights([prefixPartner, own, codeshareRow], '6254', TODAY))).toEqual(['BR28', 'CI6254', 'JX62540'])
+        })
+    })
+
+    describe('codeshareMatchLabel', () => {
+        it('names the codeshare number when it, not the own number, explains the hit', () => {
+            expect(codeshareMatchLabel(codeshareRow, '6254')).toBe('TG6254')
+            expect(codeshareMatchLabel(codeshareRow, '4507')).toBe('AV4507')
+            expect(codeshareMatchLabel(codeshareRow, 'BR-6254')).toBe('TG6254')
+        })
+
+        it('is null when the own number explains the hit, or nothing matches', () => {
+            expect(codeshareMatchLabel(codeshareRow, '28')).toBeNull()
+            expect(codeshareMatchLabel(codeshareRow, '2')).toBeNull() // "28" contains it
+            expect(codeshareMatchLabel(codeshareRow, '999')).toBeNull()
+            expect(codeshareMatchLabel({ ACode: 'BR', FlightNo: '28' }, '6254')).toBeNull()
+        })
+    })
+
+    describe('searchFlights — one store, cutoff applied', () => {
+        // Issue #160 cutoff: departures cut at 22:00, arrivals at 21:20.
+        const now = new Date('2026-09-05T22:00:00+08:00')
+        const today = (rows, query) => searchFlights(rows, query, TODAY, { now })
+        const all23xFlown = wide.filter(f => f.FlightNo !== '231')
+
+        it('a visible prefix hit keeps the day narrow: no contains rows, and nothing is "flown"', () => {
+            const result = today(wide, '23')
+            expect(codes(result.hits)).toEqual(['BR231'])
+            expect(result.contains).toEqual([])
+            // BR238 was cut too, but a direct match is on screen — the
+            // "already went" explanation would only be noise.
+            expect(result.flown).toEqual([])
+        })
+
+        it('with no prefix hit left: the contains rows are offered AND the cut rows are reported', () => {
+            const result = today(all23xFlown, '23')
+            expect(result.hits).toEqual([])
+            expect(codes(result.contains)).toEqual(['CI123', 'JX523'])
+            expect(codes(result.flown)).toEqual(['BR238'])
+        })
+
+        it('the contains rows obey the cutoff too', () => {
+            const result = today([
+                { ACode: 'BR', FlightNo: '238', AState: 'A', ODate: TODAY, OTime: '08:00:00' }, // direct, gone
+                { ACode: 'CI', FlightNo: '123', AState: 'D', ODate: TODAY, OTime: '23:55:00' }, // contains, ahead
+                { ACode: 'JX', FlightNo: '523', AState: 'A', ODate: TODAY, OTime: '10:00:00' }, // contains, gone
+            ], '23')
+            expect(codes(result.contains)).toEqual(['CI123'])
+        })
+
+        it('a flown exact match is reported, not silently "no match"', () => {
+            const result = today(wide, '238')
+            expect(result.hits).toEqual([])
+            expect(result.contains).toEqual([])
+            expect(codes(result.flown)).toEqual(['BR238'])
+        })
+
+        it('widens even when nothing numbered like the query existed at all', () => {
+            // No 23x in this store at all — not even a flown one.
+            const result = today(wide.filter(f => f.ACode !== 'BR'), '23')
+            expect(codes(result.hits)).toEqual([])
+            expect(codes(result.contains)).toEqual(['CI123', 'JX523'])
+            expect(result.flown).toEqual([])
+        })
+
+        it('genuinely absent on this day: nothing hit, nothing flown', () => {
+            expect(today(wide, '999')).toEqual({ hits: [], contains: [], flown: [] })
+        })
+
+        it('cutoff off (tomorrow): every direct match shows, nothing is "flown", contains rows still offered', () => {
+            const tomorrow = wide.map(f => ({ ...f, ODate: '2026/09/06' }))
+            const narrow = searchFlights(tomorrow, '23', '2026/09/06', { cutoff: false })
+            expect(codes(narrow.hits)).toEqual(['BR231', 'BR238'])
+            expect(narrow.contains).toEqual([])
+            expect(narrow.flown).toEqual([])
+            // No direct match on that day either -> the widened rows are waiting.
+            const no23x = tomorrow.filter(f => f.ACode !== 'BR')
+            expect(codes(searchFlights(no23x, '23', '2026/09/06', { cutoff: false }).contains)).toEqual(['CI123', 'JX523'])
+        })
+
+        it('a cancelled row past the cutoff is reported as flown too — the renderer picks the wording', () => {
+            const cancelled = { ACode: 'BR', FlightNo: '881', AState: 'D', ODate: TODAY, OTime: '09:15:00', Memo: '取消' }
+            expect(codes(today([cancelled], '881').flown)).toEqual(['BR881'])
+        })
+
+        it('is equivalent to the pre-#189 path whenever a prefix hit is visible', () => {
+            for (const q of ['23', '231', '238', '123', '5', '2', '9']) {
+                expect(today(wide, q).hits).toEqual(filterFutureFlights(matchFlights(wide, q, TODAY), now))
+            }
+        })
+    })
+
+    describe('pickSearchHits — one mode per query', () => {
+        const now = new Date('2026-09-05T22:00:00+08:00')
+        const today = rows => searchFlights(rows, '23', TODAY, { now })
+        const r = (code, number) => ({ ACode: code, FlightNo: String(number), AState: 'A', ODate: TODAY, OTime: '23:00:00' })
+        const empty = { hits: [], contains: [], flown: [] }
+
+        it('stays narrow when ANY store still has a direct match — the other store\u2019s contains rows stay out', () => {
+            const todaySearch = today([r('BR', 238)]) // 238 gone -> contains offered
+            expect(codes(todaySearch.contains)).toEqual([])
+            const withContains = today([...wide.filter(f => f.FlightNo !== '231'), r('CI', 123)])
+            const tomorrowNarrow = { hits: [r('BR', 238)], contains: [r('CI', 123)], flown: [] }
+            // tomorrowNarrow.has a direct match -> narrow everywhere
+            expect(codes(pickSearchHits([withContains, tomorrowNarrow]))).toEqual(['BR238'])
+        })
+
+        it('widens every store only when none has a direct match left; today\u2019s block first', () => {
+            const todayWide = searchFlights(wide.filter(f => f.FlightNo !== '231'), '23', TODAY, { now })
+            const tomorrowWide = { hits: [], contains: [r('JX', 523)], flown: [] }
+            expect(codes(pickSearchHits([todayWide, tomorrowWide]))).toEqual(['CI123', 'JX523', 'JX523'])
+        })
+
+        it('an unloaded store (empty result) never tips a query either way', () => {
+            expect(codes(pickSearchHits([empty, { hits: [r('BR', 238)], contains: [], flown: [] }]))).toEqual(['BR238'])
+            expect(codes(pickSearchHits([{ hits: [], contains: [r('CI', 123)], flown: [] }, empty]))).toEqual(['CI123'])
+            expect(pickSearchHits([empty, empty])).toEqual([])
+        })
+
+        it('narrow mode is exactly the pre-#189 interleave: today\u2019s matches, then tomorrow\u2019s', () => {
+            const todayNarrow = searchFlights(wide, '23', TODAY, { now }) // [BR231]
+            const tomorrowNarrow = searchFlights(wide.map(f => ({ ...f, ODate: '2026/09/06' })), '23', '2026/09/06', { cutoff: false })
+            expect(codes(pickSearchHits([todayNarrow, tomorrowNarrow]))).toEqual(['BR231', 'BR231', 'BR238'])
+        })
     })
 })
