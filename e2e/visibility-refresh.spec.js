@@ -112,6 +112,12 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
   test('no reload: mode, scroll, the open search and its results stay; the swap is silent; a manual reload still starts on arrivals', async ({ page }) => {
     test.slow()
 
+    // Non-default settings from the start — the cookies a reboot used to
+    // restore them from.
+    await page.addInitScript(() => {
+      document.cookie = 'ForwardHours=4; path=/'
+      document.cookie = 'theme=dark; path=/'
+    })
     const refresh = held(boardRows(40, 'G9'))
     const requests = await setupApi(page, {
       first: () => serve(boardRows(40, 'C1')),
@@ -120,15 +126,28 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     await page.goto('')
     await expect(page.locator('#output table.board-arrivals')).toBeVisible()
 
-    // Departures mode, scrolled mid-board, search open on a query with
-    // results in both directions — the state the issue describes.
+    // Settings a reboot used to restore from cookies (and the mode, which it
+    // did not): time range and theme (seeded above), then the airline and
+    // plane-type pins and the sort — every one in a non-default state.
+    await expect(page.locator('#time-window-toggle')).toHaveText('+4h')
+    await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
+    await page.click('a[data-airline="BR"]')
+    await page.click('#planeTypeButtons [data-planetype="A321"]')
+    await expect(page.locator('[data-planetype="A321"]')).toHaveClass(/active/)
+
+    // Departures mode, sorted the other way, scrolled mid-board, search open
+    // on a query with results in both directions — the state the issue
+    // describes.
     await page.click('#flight-mode-toggle')
     await expect(page.locator('#output table.board-departures tbody tr')).toHaveCount(40)
+    await page.locator('#output thead th:has(button[data-sort-key="flight"]) button').click()
+    await expect(page.locator('#output thead th[aria-sort="descending"]')).toHaveCount(1)
     await page.click('#search-toggle')
     await page.fill('#search-input', '1')
     await expect(page.locator('#search-results table')).toHaveCount(2)
     const departuresResults = page.locator('#search-results table').last()
     await expect(departuresResults).toContainText('C1')
+    const rangeBefore = await page.locator('#apiParams').textContent()
     const scrollY = await page.evaluate(() => {
       window.__tabMarker = 'kept'
       // Bootstrap sets `scroll-behavior: smooth` on :root, so a plain
@@ -137,8 +156,8 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
       return window.scrollY
     })
     expect(scrollY).toBe(500)
-    // Watch for the two things a reboot used to do: replay the pop-up
-    // animation, or put the loading state into a board slot.
+    // Watch for the pop-up animation a forced paint replays (class added,
+    // removed again 500ms later).
     await page.evaluate(() => {
       window.__popUps = 0
       new MutationObserver((records) => {
@@ -178,6 +197,13 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     await expect(page.locator('#search-bar')).toBeVisible()
     await expect(page.locator('#search-input')).toHaveValue('1')
     expect(requests.filter((r) => r.state === 'D').map((r) => r.nth)).toEqual([1, 2])
+    // And so is every setting that used to depend on the cookie restore.
+    await expect(page.locator('a[data-airline="BR"]')).toHaveClass(/active/)
+    await expect(page.locator('[data-planetype="A321"]')).toHaveClass(/active/)
+    await expect(page.locator('#output thead th[aria-sort="descending"]')).toHaveCount(1)
+    await expect(page.locator('#time-window-toggle')).toHaveText('+4h')
+    expect(await page.locator('#apiParams').textContent()).toBe(rangeBefore)
+    await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
 
     // The boot default is untouched: a MANUAL reload is still a fresh open.
     await page.reload()
