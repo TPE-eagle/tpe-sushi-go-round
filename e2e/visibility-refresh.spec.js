@@ -131,7 +131,9 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     await expect(departuresResults).toContainText('C1')
     const scrollY = await page.evaluate(() => {
       window.__tabMarker = 'kept'
-      window.scrollTo(0, 500)
+      // Bootstrap sets `scroll-behavior: smooth` on :root, so a plain
+      // scrollTo animates: go straight to the offset and read it settled.
+      window.scrollTo({ top: 500, behavior: 'instant' })
       return window.scrollY
     })
     expect(scrollY).toBe(500)

@@ -1468,7 +1468,11 @@ function fetchData(options = {}) {
         // Issue #141 — a background swap over an already-painted board
         // skips the pop-up animation (the paint never left).
         processFetchedData(data, { animate: !paintedFromCache && !background, fetchedAt: landedAt });
-        if (background && window.scrollY !== scrollY) window.scrollTo(0, scrollY);
+        if (background && window.scrollY !== scrollY) {
+            // Explicitly instant: Bootstrap sets `scroll-behavior: smooth` on
+            // :root, and a restore that animated would be the jump it guards.
+            window.scrollTo({ top: scrollY, left: 0, behavior: 'instant' });
+        }
         mainDataReadyForToken = requestToken;
         setSwrStatus(null);
     })
