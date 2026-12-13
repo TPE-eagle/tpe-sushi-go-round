@@ -145,9 +145,11 @@ export async function setupSmartApiRoute(page, { forceReal = false, fetchUpstrea
   })
 }
 
-export function getCurrentUTC8Date() {
-  // Get current UTC time and add 8 hours for Taiwan time
-  const now = new Date()
+export function getCurrentUTC8Date(now = new Date()) {
+  // Get current UTC time and add 8 hours for Taiwan time. The optional `now`
+  // lets a caller derive the day from the same instant the page clock is
+  // pinned to (pinBootClock below), so a node-side fixture date and the
+  // page's Date can never disagree — not even across a midnight straddle.
   const utc8Time = new Date(now.getTime() + 8 * 60 * 60 * 1000)
   return utc8Time.toISOString().split('T')[0].replace(/-/g, '/')
 }
@@ -160,6 +162,33 @@ export function fixedAtUtc8(hour, minute) {
   const nowUtc8 = new Date(Date.now() + 8 * 3600 * 1000)
   const midnightUtc8 = Date.UTC(nowUtc8.getUTCFullYear(), nowUtc8.getUTCMonth(), nowUtc8.getUTCDate())
   return new Date(midnightUtc8 + hour * 3600 * 1000 + minute * 60 * 1000 - 8 * 3600 * 1000)
+}
+
+// Pin the page's Date — and only Date; timers keep running, which the SWR
+// specs need — to a fixed UTC+8 wall-clock moment TODAY, and return that
+// instant so node-side fixtures can be derived from the very same moment.
+//
+// Why (issue #186, the #163 class): once the UTC+8 clock reaches the
+// evening, the board's +2h window crosses midnight and the app — by design
+// (issue #145) — issues an extra next-day POST for the current mode
+// (fetchNextDayStores(): same URL, same AState, so the mock routes answer it
+// like any other request) and renders the Range caption in the
+// cross-midnight `MM/DD HH:MM` form. Every "exactly one request" and every
+// bare `HH:MM - HH:MM` assertion then fails for the rest of the day. 11:00
+// UTC+8 is the repo's established daytime pin (board-sort, flight-search):
+// before the 16:00 next-day search gate, hours away from the truncation
+// edge, and — being today — it keeps getCurrentUTC8Date()/getMockFlightData()
+// (real clock) on the same calendar day as the page. Call it in beforeEach,
+// before page.goto(): setFixedTime installs the clock for later navigations.
+//
+// Where a node-side value must be relative to "now" (e.g. a stale-cache
+// timestamp), derive it from the returned instant or evaluate Date.now()
+// inside the page — never from node's real Date.now(), which the pin does
+// not move.
+export async function pinBootClock(page, hour = 11, minute = 0) {
+  const pinned = fixedAtUtc8(hour, minute)
+  await page.clock.setFixedTime(pinned)
+  return pinned
 }
 
 export function getCurrentUTC8DateTime() {

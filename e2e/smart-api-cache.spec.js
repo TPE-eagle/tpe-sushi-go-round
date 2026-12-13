@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { setupSmartApiRoute, waitForApiAndTable, blockGoogleAnalytics, getMockFlightData, __resetSmartApiCache, requestAState } from './test-helpers.js'
+import { setupSmartApiRoute, waitForApiAndTable, blockGoogleAnalytics, getMockFlightData, __resetSmartApiCache, requestAState, pinBootClock } from './test-helpers.js'
 
 const FLIGHT_API = 'https://www.taoyuan-airport.com/api/api/flight/a_flight'
 
@@ -20,10 +20,16 @@ const FLIGHT_API = 'https://www.taoyuan-airport.com/api/api/flight/a_flight'
 // the function has zero callers outside this file, so nothing exercises
 // that path today.
 test.describe('setupSmartApiRoute — issue #38: cache is keyed on AState, not URL alone', () => {
-  test.beforeEach(() => {
+  test.beforeEach(async ({ page }) => {
     // Module-level cache survives across tests in one worker; a cold cache
     // per test keeps each one independent of execution order.
     __resetSmartApiCache()
+    // Issue #186 — both tests below count requests/responses per AState.
+    // Once the board window crosses midnight the app issues its next-day
+    // POST (issue #145: same URL, same AState), which the route double
+    // answers like any other request and the counts go off by one for the
+    // rest of the UTC+8 day. Pin Date away from that edge.
+    await pinBootClock(page)
   })
 
   function fixtureFetchUpstream() {

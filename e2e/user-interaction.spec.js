@@ -1,8 +1,12 @@
 import { test, expect } from '@playwright/test'
-import { setupMockApiRoute, waitForApiAndTable, blockGoogleAnalytics } from './test-helpers.js'
+import { setupMockApiRoute, waitForApiAndTable, blockGoogleAnalytics, pinBootClock } from './test-helpers.js'
 
 test.describe('User Interaction Tests', () => {
   test.beforeEach(async ({ page }) => {
+    // Issue #186 — pin Date (timers untouched) for the whole file so the
+    // Range caption and the boot request pattern never depend on the UTC+8
+    // wall clock; see pinBootClock for the end-of-day window this avoids.
+    await pinBootClock(page)
     // Block Google Analytics requests
     await blockGoogleAnalytics(page)
     // Set up mock API response for each test with current date
@@ -198,10 +202,9 @@ test.describe('User Interaction Tests', () => {
     // identical "… - 23:59" range once the rounded window start crosses
     // 22:00 UTC+8, which made the range-inequality assertion below fail for
     // any CI run landing in the daily 22:10–23:59 UTC+8 window (seen live on
-    // the vitest-5 PR). Pin the app's Date to a mid-afternoon UTC+8 moment
-    // where no truncation bites, so the assertion is deterministic
-    // year-round. setFixed only pins Date; timers still run normally.
-    await page.clock.setFixedTime('2026-06-15T08:00:00Z') // 16:00 UTC+8, far from the truncation edge
+    // the vitest-5 PR). The whole file is pinned to a daytime UTC+8 moment in
+    // beforeEach (pinBootClock, issue #186) where no truncation bites, so the
+    // assertion is deterministic year-round.
     await page.goto('/')
     await page.waitForSelector('#apiParams')
     // The selector lives in the About drawer header (issue #130 follow-up).

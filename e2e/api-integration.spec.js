@@ -1,10 +1,15 @@
 import { test, expect } from '@playwright/test'
 import { parseApiResponse, createApiPostData, getTimeWindow, getTimeWindowConfig, formatToUTC8_HHMM } from '../src/utils/flightUtils.js'
-import { getCurrentUTC8Date, getMockFlightData, waitForApiAndTable, setupMockApiRoute, blockGoogleAnalytics } from './test-helpers.js'
+import { getCurrentUTC8Date, getMockFlightData, waitForApiAndTable, setupMockApiRoute, blockGoogleAnalytics, pinBootClock } from './test-helpers.js'
 
 test.describe('API Integration Tests', () => {
   test.beforeEach(async ({ page }) => {
     await blockGoogleAnalytics(page)
+    // Issue #186 — the mode-switch test below counts boot responses per
+    // AState; that count is only exact when the board window does not cross
+    // midnight (the app then issues its next-day POST, issue #145). Pin Date
+    // for the whole file via the shared helper, before any navigation.
+    await pinBootClock(page)
   })
 
   test('should send correct API parameters', async ({ page, request }) => {
