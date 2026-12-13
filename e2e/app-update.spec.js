@@ -32,8 +32,9 @@ import { blockGoogleAnalytics, fixedAtUtc8, setupMockApiRoute, waitForApiAndTabl
 // real one — boots controlled by the new build and has nothing to update to.
 const SCENARIO_KEY = 'e2e_sw_scenario'
 const RELOAD_SESSION_KEY = 'tpe_app_reload'
-// The fake's update() and SKIP_WAITING counters, mirrored the same way (the
-// window copies start over at the reload).
+// The fake's update() and SKIP_WAITING counters, kept in sessionStorage:
+// they must survive the reload, which a window variable would not (so
+// none is kept on window — a counter nobody bumps reads as 0 forever).
 const UPDATE_COUNT_KEY = 'e2e_sw_update'
 const SKIP_WAITING_KEY = 'e2e_sw_skipWaiting'
 
@@ -119,7 +120,7 @@ async function installFakeServiceWorker(page, initialScenario) {
     }
     const registration = new FakeRegistration((sessionStorage.getItem(scenarioKey) ?? initialScenario) === 'update')
     container.controller = registration.current
-    window.__e2e_sw = { update: 0, registration }
+    window.__e2e_sw = { registration }
     Object.defineProperty(navigator, 'serviceWorker', {
       configurable: true,
       value: container,
@@ -196,7 +197,7 @@ test.describe('A tab returning after a deploy runs the new build (issue #193)', 
     await returnToTab(page)
     await expect(page.locator('#swr-status')).toHaveText('✓ Updated', { timeout: 15000 })
     expect(await marker(page)).toBe('new build')
-    expect(await page.evaluate(() => window.__e2e_sw.update)).toBe(1)
+    expect(await sessionCount(page, UPDATE_COUNT_KEY)).toBe(2)
     expect(await sessionCount(page, SKIP_WAITING_KEY)).toBe(1)
     expect(await appUpdatedEvents(page)).toHaveLength(1)
   })
@@ -249,7 +250,7 @@ test.describe('A tab returning after a deploy runs the new build (issue #193)', 
     await returnToTab(page)
     await expect(page.locator('#swr-status')).toHaveText('✓ Updated', { timeout: 15000 })
     expect(await marker(page)).toBe('kept')
-    expect(await page.evaluate(() => window.__e2e_sw.update)).toBe(1)
+    expect(await sessionCount(page, UPDATE_COUNT_KEY)).toBe(1)
     expect(await sessionCount(page, SKIP_WAITING_KEY)).toBe(0)
     expect(await appUpdatedEvents(page)).toHaveLength(0)
   })
@@ -267,7 +268,7 @@ test.describe('A tab returning after a deploy runs the new build (issue #193)', 
     expect(await marker(page)).toBe('kept')
     // The check did find the worker (installed, parked as waiting) — the
     // guard, not a missed install, is what kept the reload from happening.
-    expect(await page.evaluate(() => window.__e2e_sw.update)).toBe(1)
+    expect(await sessionCount(page, UPDATE_COUNT_KEY)).toBe(1)
     expect(await page.evaluate(() => window.__e2e_sw.registration.waiting?.state ?? null)).toBe('installed')
     expect(await sessionCount(page, SKIP_WAITING_KEY)).toBe(0)
     expect(await appUpdatedEvents(page)).toHaveLength(0)
