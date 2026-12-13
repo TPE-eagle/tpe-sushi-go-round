@@ -2678,9 +2678,14 @@ function codeshareMatchLabel(flight, query) {
 }
 
 function searchFlights(flights, query, todayStr, { now = new Date() } = {}) {
-    const showable = (flight) => !(isCancelledFlight(flight) && alreadyFlown(flight, now));
+    // The one direct match still held back: a CANCELLED row past the #160
+    // window start for its mode (arrivals 40 min after its time, departures
+    // on the 10-minute grid — the cancelled behaviour the issue keeps as
+    // is). It has no gate, carousel or return gate to show, so the renderer
+    // says "cancelled" instead. Every other row always shows (#195).
+    const heldBack = (flight) => isCancelledFlight(flight) && filterFutureFlights([flight], now).length === 0;
     const direct = matchFlights(flights, query, todayStr, false, now);
-    const live = direct.filter(showable);
+    const live = direct.filter(flight => !heldBack(flight));
     return {
         hits: live,
         // Numbers that merely CONTAIN the query — computed only when this
@@ -2690,8 +2695,8 @@ function searchFlights(flights, query, todayStr, { now = new Date() } = {}) {
         // merely happens to contain a 7.
         contains: live.length || flightDigits(normalizeFlightQuery(query)).length < 2
             ? []
-            : matchFlights(flights, query, todayStr, true, now).filter(showable),
-        cancelledGone: live.length ? [] : direct.filter(flight => !showable(flight)),
+            : matchFlights(flights, query, todayStr, true, now).filter(flight => !heldBack(flight)),
+        cancelledGone: live.length ? [] : direct.filter(heldBack),
     };
 }
 
@@ -2705,13 +2710,45 @@ function pickSearchHits(searches) {
     const widened = searches.every(search => search.hits.length === 0);
     return searches.flatMap(search => (widened ? search.contains : search.hits));
 }
+// Issue #160 — the search cutoff's lower bound: the board window's START per
+// mode, mirroring getTimeWindow/getTimeWindowConfig below (round now down
+// to the nearest 10 minutes; arrivals −40 min before it, departures AT it).
+// Issue #195 removed the cutoff for flights that arrived / departed — they
+// are results now — but the cancelled behaviour "stays as it is": this is
+// still the bound at which a CANCELLED row stops being a result and becomes
+// the "cancelled today" line (searchFlights).
+function windowStartForMode(mode, now) {
+    const rounded = new Date(now.getTime());
+    rounded.setMinutes(Math.floor(rounded.getMinutes() / 10) * 10, 0, 0);
+    return new Date(rounded.getTime() + (mode === 'A' ? -40 : 0) * 60 * 1000);
+}
+
+// Issue #160 — rows still inside the window-start bound above (mirrored in
+// src/utils/flightUtils.js per the dual-copy rule). Effective time =
+// RDate/RTime pair when both exist, else ODate/OTime, parsed as UTC+8.
+// Unparseable times abstain (kept). Since #195 only cancelled rows are
+// ever removed by it.
+function filterFutureFlights(flights, now = new Date()) {
+    const isBeforeWindowStart = (flight) => {
+        const revised = flight.RDate && flight.RTime;
+        const dateStr = revised ? flight.RDate : flight.ODate;
+        const timeStr = revised ? flight.RTime : flight.OTime;
+        if (!dateStr || !timeStr) return false;
+        const effective = new Date(`${String(dateStr).replace(/\//g, '-')}T${timeStr}+08:00`);
+        if (Number.isNaN(effective.getTime())) return false;
+        return effective < windowStartForMode(flight.AState, now);
+    };
+    return flights.filter(flight => !isBeforeWindowStart(flight));
+}
+
 // Issue #195 — whether a today row has already arrived (A) or departed (D):
 // its effective time — RDate/RTime when both exist, else ODate/OTime, parsed
 // as UTC+8 exactly like filterFlightsByTime — is strictly before `now`.
 // Purely time-based, and it abstains: a missing or unparseable time is never
-// "flown". This replaces the #160 cutoff (filterFutureFlights): the same
-// effective-time rule now ORDERS and MARKS rows instead of removing them, so
-// a flight's carousel or return gate stays on screen after it has operated.
+// "flown". It is the #160 cutoff's effective-time rule turned into an
+// ordering and a mark instead of a removal, so a flight's carousel or return
+// gate stays on screen after it has operated; the cutoff itself
+// (filterFutureFlights, window start) now only bounds CANCELLED rows.
 function alreadyFlown(flight, now = new Date()) {
     const revised = flight.RDate && flight.RTime;
     const dateStr = revised ? flight.RDate : flight.ODate;
@@ -2930,7 +2967,7 @@ function renderSearchResults() {
     const capDep = depMatches.slice(0, SEARCH_RESULT_CAP);
 
     // Issue #195 — the one explanation left: a number whose only matches
-    // today were CANCELLED rows past their time (nothing to show on those)
+    // today were CANCELLED rows past the window start (nothing to show on those)
     // reads "cancelled", never "no match". Arrived / departed rows are on
     // screen as rows now, so they need no note.
     const cancelledGone = todayUnscopedSearch?.cancelledGone.length
@@ -3002,7 +3039,7 @@ function renderSearchResults() {
             // claimed "no flight".
             // Issue #189 — a number that did NOT operate today keeps that copy
             // plus a nudge to try another form; one whose matches were all
-            // cancelled (and past their time) is explained by the note.
+            // cancelled (and past the window start) is explained by the note.
             const emptyText = cancelledNote || [
                 tomorrowLoaded ? t.search.noMatchWithTomorrow : t.search.noMatch,
                 t.search.noMatchHint,
@@ -3124,8 +3161,8 @@ function buildSearchTable(rows, direction, isSmall, tomorrowStr = null, query = 
         const isTomorrowRow = tomorrowStr !== null && flight.ODate === tomorrowStr;
         // Issue #195 — arrived / departed chip. No row muting, no blank
         // cells: the carousel or return gate is exactly what the crew is
-        // looking for. A cancelled row is never marked flown (one past its
-        // time is held back from the table altogether, searchFlights).
+        // looking for. A cancelled row is never marked flown (one past the
+        // window start is held back from the table, searchFlights).
         const flown = !cancelled && alreadyFlown(flight, now);
         const returnCell = direction === 'D' && !cancelled
             ? buildReturnGateCellFrom(flight, isTomorrowRow ? returnPoolTomorrow : returnPool, isSmall)

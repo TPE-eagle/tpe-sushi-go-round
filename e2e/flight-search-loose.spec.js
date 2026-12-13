@@ -43,7 +43,7 @@ function makeRows({ visible23x = false } = {}) {
           // BR190's return leg: same airline / city / day / aircraft family,
           // |ΔFlightNo| = 1, gap 510 min inside NRT's plausible window.
           row({ FlightNo: '191', OTime: '15:30:00', Gate: 'C8', StopCode: '04' }),
-          row({ FlightNo: '777', OTime: '09:30:00', Memo: '取消' }), // cancelled, past its time
+          row({ FlightNo: '777', OTime: '09:30:00', Memo: '取消' }), // cancelled, past the window start
           ...(visible23x ? [row({ FlightNo: '239', OTime: '23:45:00' })] : []),
         ]
       }
@@ -248,7 +248,7 @@ test.describe('Loose quick-dial search (issue #189, rows kept per #195)', () => 
     await expect(page.locator('#search-results .codeshare-note')).toHaveText('共掛 AV4507')
   })
 
-  test('a cancelled number past its time is "cancelled", not a blank row and not "no such flight"', async ({ page }) => {
+  test('a cancelled number past the window start is "cancelled", not a blank row and not "no such flight"', async ({ page }) => {
     await boot(page)
     await page.fill('#search-input', '777')
 

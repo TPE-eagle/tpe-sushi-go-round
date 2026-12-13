@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
-    normalizeFlightQuery, matchFlights, alreadyFlown, isCancelledFlight,
+    normalizeFlightQuery, matchFlights, alreadyFlown, isCancelledFlight, filterFutureFlights,
     flightDigits, codeshareNumbers, codeshareMatchLabel, searchFlights, pickSearchHits,
 } from '../utils/flightUtils.js'
 
@@ -155,6 +155,37 @@ describe('alreadyFlown (search: arrived / departed = effective time before now)'
         expect(isCancelledFlight({ Memo: '' })).toBe(false)
         expect(isCancelledFlight({ Memo: null })).toBe(false)
         expect(isCancelledFlight(undefined)).toBe(false)
+    })
+})
+
+// Issue #160 — the search cutoff's bound, which issue #195 keeps for ONE
+// purpose: a CANCELLED row stops being a result and becomes the "cancelled
+// today" line once it is past the window START for its mode (arrivals 40 min
+// after roundDown10(now), departures AT it). No upper bound; unparseable
+// times abstain (kept).
+describe('filterFutureFlights (cancelled bound at windowStart — the #160 rule, kept by #195)', () => {
+    const now = new Date('2026-09-05T22:00:00+08:00')
+    const mk = (over = {}) => ({ ACode: 'BR', FlightNo: '900', AState: 'D', ODate: TODAY, OTime: '08:30:00', Gate: 'C5', Memo: '取消', ...over })
+
+    it('departures are cut at roundDown10(now), arrivals 40 minutes earlier', () => {
+        const kept = filterFutureFlights([
+            mk({ FlightNo: '901', OTime: '22:00:00' }), // exactly at the bound — kept
+            mk({ FlightNo: '906', OTime: '21:55:00' }), // inside the rounding gap, before it — cut
+            mk({ FlightNo: '903', AState: 'A', OTime: '21:50:00' }), // arrival 10 min ago — kept (the grace)
+            mk({ FlightNo: '904', AState: 'A', OTime: '21:10:00' }), // before 21:20 — cut
+        ], now)
+        expect(kept.map(f => f.FlightNo)).toEqual(['901', '903'])
+    })
+
+    it('prefers the revised RDate/RTime pair; an incomplete pair falls back to the schedule', () => {
+        expect(filterFutureFlights([mk({ RDate: TODAY, RTime: '23:10:00' })], now)).toHaveLength(1)
+        expect(filterFutureFlights([mk({ OTime: '23:30:00', RDate: TODAY, RTime: '09:00:00' })], now)).toEqual([])
+        expect(filterFutureFlights([mk({ RDate: TODAY })], now)).toEqual([])
+    })
+
+    it('a missing or unparseable time abstains (kept)', () => {
+        expect(filterFutureFlights([mk({ OTime: '' })], now)).toHaveLength(1)
+        expect(filterFutureFlights([mk({ OTime: 'not-a-time' })], now)).toHaveLength(1)
     })
 })
 
@@ -385,12 +416,25 @@ describe('issue #189 — contains widening, codeshare numbers, searchFlights', (
             expect(two.contains).toEqual([])
         })
 
-        it('a cancelled row past its time is held back and reported as cancelledGone — never "no match"', () => {
+        it('a cancelled row past the #160 window start is held back and reported as cancelledGone — never "no match"', () => {
             const cancelled = { ACode: 'BR', FlightNo: '881', AState: 'D', ODate: TODAY, OTime: '09:15:00', Memo: '取消' }
             const result = today([cancelled], '881')
             expect(result.hits).toEqual([])
             expect(result.contains).toEqual([])
             expect(codes(result.cancelledGone)).toEqual(['BR881'])
+        })
+
+        it('a cancelled row still inside the window-start grace stays a hit (panel: cancelled timing unchanged)', () => {
+            // now 22:00 -> arrivals windowStart 21:20, departures 22:00.
+            const grace = { ACode: 'BR', FlightNo: '883', AState: 'A', ODate: TODAY, OTime: '21:50:00', Memo: '取消' }
+            expect(codes(today([grace], '883').hits)).toEqual(['BR883'])
+            expect(today([grace], '883').cancelledGone).toEqual([])
+            // The same cancellation as a departure (bound 22:00) is already past it.
+            const asDeparture = { ...grace, AState: 'D' }
+            expect(codes(today([asDeparture], '883').cancelledGone)).toEqual(['BR883'])
+            // And an arrival before 21:20 too.
+            const early = { ...grace, OTime: '21:10:00' }
+            expect(codes(today([early], '883').cancelledGone)).toEqual(['BR883'])
         })
 
         it('a cancelled row still ahead stays a hit (the renderer shows it with the cancelled chip)', () => {

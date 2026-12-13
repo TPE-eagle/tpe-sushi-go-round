@@ -40,7 +40,7 @@ const FIXTURE = [
     row({ FlightNo: '231', OTime: '10:00:00' }),
     row({ FlightNo: '230', OTime: '23:45:00' }),                 // the one 23x still ahead today
     row({ FlightNo: '191', OTime: '15:30:00', Gate: 'C8', StopCode: '04' }), // BR190's return leg (gap 510 min, inside NRT's [430, 630])
-    row({ FlightNo: '777', OTime: '09:30:00', Memo: '取消' }),    // cancelled, past its time
+    row({ FlightNo: '777', OTime: '09:30:00', Memo: '取消' }),    // cancelled, past the window start
     // today — departures
     row({ FlightNo: '190', AState: 'D', OTime: '07:00:00' }),    // departed
     row({
@@ -161,7 +161,7 @@ describe('quick-dial search render path (issue #189, rows kept per #195)', () =>
         expect(rowsText()[0]).toMatch(/^CI119 /)
     })
 
-    it('a cancelled number past its time is "cancelled", not a row and not "already arrived"', () => {
+    it('a cancelled number past the window start is "cancelled", not a row and not "already arrived"', () => {
         type('777')
         expect(empty()).toBe('Flights starting with 777 are cancelled today.')
         expect(note()).toBeNull()

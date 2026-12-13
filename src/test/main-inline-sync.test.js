@@ -23,6 +23,8 @@ const MIRRORED = [
     'codeshareMatchLabel',
     'searchFlights',
     'pickSearchHits',
+    'windowStartForMode',
+    'filterFutureFlights',
     'isCancelledFlight',
     'alreadyFlown',
 ]
