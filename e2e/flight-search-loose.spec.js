@@ -98,7 +98,7 @@ test.describe('Loose quick-dial search (issue #189)', () => {
     await boot(page)
     await page.fill('#search-input', '227')
 
-    await expect(note(page)).toHaveText('班號 227 開頭的班機今天已經抵達。')
+    await expect(note(page)).toHaveText('班號 227 開頭的班機今天已抵達。')
     // The explanation is printed once, and it leads the results.
     await expect(page.locator('#search-results .search-note, #search-results .search-empty')).toHaveCount(1)
     await expect(page.locator('#search-results > *').first()).toHaveClass(/search-note/)
@@ -111,7 +111,7 @@ test.describe('Loose quick-dial search (issue #189)', () => {
     await boot(page)
     for (const query of ['190', 'br 190', 'BR-190']) {
       await page.fill('#search-input', query)
-      await expect(note(page)).toHaveText('班號 190 開頭的班機今天已經起飛。')
+      await expect(note(page)).toHaveText('班號 190 開頭的班機今天已出發。')
       await expect(rows(page)).toHaveCount(1)
       await expect(rows(page).first()).toContainText('BR190')
       await expect(rows(page).first()).toContainText('明日')
@@ -128,7 +128,7 @@ test.describe('Loose quick-dial search (issue #189)', () => {
     await expect(rows(page)).toHaveCount(2)
     await page.keyboard.type('3')
 
-    await expect(note(page)).toHaveText('班號 23 開頭的班機今天已經抵達。')
+    await expect(note(page)).toHaveText('班號 23 開頭的班機今天已抵達。')
     await expect(rows(page)).toHaveCount(2)
     await expect(rows(page).nth(0)).toContainText('CI123')
     await expect(rows(page).nth(1)).toContainText('JX523')
@@ -144,7 +144,7 @@ test.describe('Loose quick-dial search (issue #189)', () => {
     // "19": today's BR190 departed, tomorrow's BR190 is a direct match — so
     // CI119 (which merely contains 19) stays out, and the note explains the gap.
     await page.fill('#search-input', '19')
-    await expect(note(page)).toHaveText('班號 19 開頭的班機今天已經起飛。')
+    await expect(note(page)).toHaveText('班號 19 開頭的班機今天已出發。')
     await expect(rows(page)).toHaveCount(1)
     await expect(rows(page).first()).toContainText('BR190')
     await expect(rows(page).first()).toContainText('明日')
@@ -216,7 +216,7 @@ test.describe('Loose quick-dial search (issue #189)', () => {
 
     await page.fill('#search-input', '23')
     // BR's 23x arrivals already went; CI123 / JX523 exist but are another airline.
-    await expect(note(page)).toHaveText('班號 23 開頭的班機今天已經抵達。')
+    await expect(note(page)).toHaveText('班號 23 開頭的班機今天已抵達。')
     await expect(page.locator('#search-show-all')).toBeVisible()
     await expect(rows(page)).toHaveCount(0)
 
