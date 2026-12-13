@@ -73,6 +73,12 @@ const SW_ACTIVATE_TIMEOUT_MS = 1500;
 // for a genuinely new worker; this is the backstop.
 const APP_RELOAD_GUARD_MS = 30 * 1000;
 const APP_RELOAD_SESSION_KEY = 'tpe_app_reload';
+// Issue #193 — how long the app_updated push gets to be acknowledged before
+// the reload goes ahead regardless. GTM processes a dataLayer push off the
+// current task and calls the entry's eventCallback once the tags it
+// triggered have fired, so a reload in the same tick can drop the hit. With
+// no GTM on the page the callback never comes and this is the whole wait.
+const APP_UPDATED_CALLBACK_MAX_MS = 300;
 const THEME_COOKIE_NAME = 'theme';
 // Issue #130 follow-up — the window selection is cookie-persisted (owner
 // decision 2026-09-05, superseding #88's in-memory-only D3) so it survives
@@ -220,6 +226,13 @@ let appUpdateWaiter = null;
 // Issue #193 — the registration object whose `updatefound` is already
 // wired to the waiter above (one listener per object, not per return).
 let watchedRegistration = null;
+// Issue #193 — the worker that controlled this page when it booted, i.e.
+// the build this code is (null when nothing did). Once a worker activates,
+// every page the registration controls is switched to it — Activate step
+// 8, `controllerchange` — whichever tab asked it to skip waiting; a page
+// that was switched keeps running the old build until it navigates. So a
+// controller other than this one means a newer build is active.
+const bootController = ('serviceWorker' in navigator) ? navigator.serviceWorker.controller : null;
 // Issue #141 — current SWR indicator state ({ kind: 'updating' } while a
 // background revalidation runs, { kind: 'stale', timestamp } when the
 // revalidation failed and the board is showing cached data, { kind: 'error'
@@ -3507,22 +3520,27 @@ function handleViewportChange() {
 // Issue #193 — is a newer build ready for this page? The generated service
 // worker does not skip waiting on its own (workbox is configured without
 // `skipWaiting`, so it carries the `SKIP_WAITING` message listener instead),
-// and an updated worker parks in `registration.waiting` until a page asks
-// it to activate. Nor does it claim existing pages, so once active, a page
-// still controlled by the previous worker (`controller !== active`) keeps
-// running the old build until it navigates. A page with no controller (a
-// first visit, before any worker has taken it over) has nothing to update
-// from — the first install is not an update.
+// so an updated worker parks in `registration.waiting` until a page asks
+// it to activate. Once anything asks (this page or another tab) it
+// activates and the pages the registration controls are switched to it
+// (`controllerchange`) — but a switched page goes on running the old build
+// until it navigates. So: a worker waiting, or active but not (yet) this
+// page's controller, or a controller other than the one this page booted
+// on. A page with no controller at all (a first visit, a hard reload) is
+// never served by the worker: once one is active or waiting it reloads
+// once — onto the build it is already running — and is controlled from
+// then on. Without that, such a page would never pick up any deploy.
 function hasNewerWorker(registration) {
     const controller = navigator.serviceWorker.controller;
-    if (!controller) return false;
-    return Boolean(registration.waiting) || registration.active !== controller;
+    const waiting = Boolean(registration.waiting);
+    if (!controller) return waiting || Boolean(registration.active);
+    return waiting || registration.active !== controller || controller !== bootController;
 }
 
 // Issue #193 — a worker reached `installed` while a check is open: hand the
-// registration to it if that worker is newer than the page's, otherwise
-// (a first install) settle the check as "nothing". With no check open this
-// is a no-op: nothing reloads outside the return window.
+// registration to it if that means a newer build for this page
+// (`hasNewerWorker`), otherwise settle the check as "nothing". With no
+// check open this is a no-op: nothing reloads outside the return window.
 function noteWorkerInstalled(registration) {
     const finish = appUpdateWaiter;
     if (!finish) return;
@@ -3583,19 +3601,26 @@ function checkForAppUpdate() {
     });
 }
 
-// Issue #193 — postMessage({ type: 'SKIP_WAITING' }) is what the generated
-// worker answers to. Resolves true once it is active, false if nothing was
-// waiting or it did not get there in time.
-function activateWaitingWorker(registration) {
+// Issue #193 — make sure the worker the reload will be served by is
+// `activated`, and wait for it if it is not: a reload issued earlier could be
+// served by the previous worker's precache, or by a worker still running
+// its activate handler. A waiting worker is asked to skip waiting —
+// postMessage({ type: 'SKIP_WAITING' }) is what the generated worker answers
+// to; a worker that is already activating (a first install with nothing
+// active before it, or another tab's ask) is only waited for. Resolves true
+// once it is active, false if it did not get there in time.
+function ensureWorkerActivated(registration) {
+    const waiting = registration.waiting;
+    const worker = waiting ?? registration.active;
+    if (!worker || worker.state === 'activated') return Promise.resolve(true);
     return new Promise(resolve => {
-        const worker = registration.waiting;
-        if (!worker) return resolve(false);
         const timer = setTimeout(() => resolve(false), SW_ACTIVATE_TIMEOUT_MS);
         worker.addEventListener('statechange', () => {
             if (worker.state !== 'activated') return;
             clearTimeout(timer);
             resolve(true);
         });
+        if (!waiting) return;
         try {
             worker.postMessage({ type: 'SKIP_WAITING' });
         } catch {
@@ -3609,18 +3634,15 @@ function activateWaitingWorker(registration) {
 // build. true once the reload has started; false when it has not — the loop
 // guard is tripped, or the worker did not activate in time — and the caller
 // refreshes in place instead: the next return looks at the registration
-// again and finds either the worker still waiting or active-but-not-yet-
-// controller. A worker that is already active (another tab asked it to skip
-// waiting) needs no activation: the reload lands on it.
+// again and finds the worker active (its controller switched meanwhile, or
+// active but not yet its controller) and reloads without asking again.
 async function reloadForAppUpdate(registration) {
-    let lastReloadAt = 0;
-    try {
-        lastReloadAt = Number(sessionStorage.getItem(APP_RELOAD_SESSION_KEY)) || 0;
-    } catch {
-        // sessionStorage unavailable: no stamp to read, and none to write.
-    }
-    if (Date.now() - lastReloadAt < APP_RELOAD_GUARD_MS) return false;
-    if (registration.waiting && !(await activateWaitingWorker(registration))) return false;
+    if (reloadGuardHolds()) return false;
+    if (!(await ensureWorkerActivated(registration))) return false;
+    // Read again after the await: a second return whose check opened while
+    // this one was waiting for activation waits for the same `activated`
+    // event, and whichever of the two resumes first stamps and reloads.
+    if (reloadGuardHolds()) return false;
     try {
         sessionStorage.setItem(APP_RELOAD_SESSION_KEY, String(Date.now()));
     } catch {
@@ -3629,9 +3651,43 @@ async function reloadForAppUpdate(registration) {
     // The reload is a real navigation (nav_type=reload + board_rendered in
     // GTM); this is the one-line marker that it was for a new build. The
     // push only — no tracking code lives in the repo.
-    (window.dataLayer = window.dataLayer || []).push({ event: 'app_updated', refresh_trigger: 'tab_return' });
+    await notifyAppUpdated();
     window.location.reload();
     return true;
+}
+
+function reloadGuardHolds() {
+    let lastReloadAt = 0;
+    try {
+        lastReloadAt = Number(sessionStorage.getItem(APP_RELOAD_SESSION_KEY)) || 0;
+    } catch {
+        // sessionStorage unavailable: no stamp to read, and none to write.
+    }
+    return Date.now() - lastReloadAt < APP_RELOAD_GUARD_MS;
+}
+
+// Issue #193 — the app_updated marker, then a short wait for it to be
+// acknowledged (GTM calls eventCallback when the tags it triggered have
+// fired) so the navigation does not cut the hit off. Resolves after
+// APP_UPDATED_CALLBACK_MAX_MS at the latest.
+function notifyAppUpdated() {
+    return new Promise(resolve => {
+        const timer = setTimeout(resolve, APP_UPDATED_CALLBACK_MAX_MS);
+        try {
+            (window.dataLayer = window.dataLayer || []).push({
+                event: 'app_updated',
+                refresh_trigger: 'tab_return',
+                eventCallback: () => {
+                    clearTimeout(timer);
+                    resolve();
+                },
+            });
+        } catch {
+            // A dataLayer that cannot take the push must not hold the reload.
+            clearTimeout(timer);
+            resolve();
+        }
+    });
 }
 
 function setupEventListeners() {

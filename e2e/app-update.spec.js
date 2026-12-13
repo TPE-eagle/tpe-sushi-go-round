@@ -9,36 +9,49 @@
 // build; otherwise the #190 refresh runs exactly as before.
 //
 // vite dev serves no service worker, so navigator.serviceWorker is replaced
-// before any page script runs with a fake built on workbox's real lifecycle:
-// update() → updatefound → installing → installed (waiting) →
-// postMessage({ type: 'SKIP_WAITING' }) → activated. What these specs assert
-// is the page's side of that contract in a real browser: the reload is a real
-// navigation that happens once and lands on the new build (the fake's state
-// rides through it in sessionStorage, as a real registration would), the
-// #190 in-place refresh is what runs when there is nothing to reload onto,
-// and the loop guard keeps a second reload from following. The decision
-// logic itself (deadlines, late installs, first install, offline) is in
-// src/test/app-update.test.js.
+// before any page script runs with a fake that follows the service worker
+// spec's lifecycle and ordering: update() sets `installing` and fires
+// `updatefound` before its promise settles; the install finishes into
+// `waiting`; postMessage({ type: 'SKIP_WAITING' }) activates it, and on
+// activation every page the registration controls is switched to it
+// (Activate step 8 — controllerchange), whichever page asked. What these
+// specs assert is the page's side of that contract in a real browser: the
+// reload is a real navigation that happens once and lands on the new build
+// (the fake's state rides through it in sessionStorage, as a real
+// registration's would), a page whose controller was switched by another tab
+// reloads too, the #190 in-place refresh is what runs when there is nothing
+// to reload onto, and the loop guard keeps a second reload from following.
+// The decision logic itself (deadlines, late installs, first install,
+// offline, overlapping checks) is in src/test/app-update.test.js.
 import { test, expect } from '@playwright/test'
 import { blockGoogleAnalytics, fixedAtUtc8, setupMockApiRoute, waitForApiAndTable } from './test-helpers.js'
 
 // Scenario of the fake registration, kept in sessionStorage so it rides
 // through the reload like a real registration's state would: the fake sets
 // it to 'current' when it activates a worker, and the reloaded page — like a
-// real one — is controlled by the new build and has nothing to update to.
+// real one — boots controlled by the new build and has nothing to update to.
 const SCENARIO_KEY = 'e2e_sw_scenario'
 const RELOAD_SESSION_KEY = 'tpe_app_reload'
+// The fake's update() and SKIP_WAITING counters, mirrored the same way (the
+// window copies start over at the reload).
+const UPDATE_COUNT_KEY = 'e2e_sw_update'
+const SKIP_WAITING_KEY = 'e2e_sw_skipWaiting'
 
 // The fake, installed before main.js. `initialScenario` is 'update'
 // (update() finds a new worker, which parks as waiting until asked to skip
 // waiting) or 'current' (nothing new); it only applies when sessionStorage
 // has no scenario yet, i.e. on the first load.
 async function installFakeServiceWorker(page, initialScenario) {
-  await page.addInitScript(([scenarioKey, initialScenario]) => {
+  await page.addInitScript(([scenarioKey, initialScenario, updateKey, skipWaitingKey]) => {
     class Emitter {
       constructor() { this.listeners = {} }
       addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) }
       emit(type) { for (const fn of this.listeners[type] || []) fn({ target: this }) }
+    }
+    const bump = (key) => sessionStorage.setItem(key, String(Number(sessionStorage.getItem(key) || 0) + 1))
+    const container = {
+      controller: null,
+      getRegistration: async () => registration,
     }
     class FakeWorker extends Emitter {
       constructor(state, registration) {
@@ -47,20 +60,12 @@ async function installFakeServiceWorker(page, initialScenario) {
         this.registration = registration
       }
       // What the generated worker's SKIP_WAITING listener does: skip
-      // waiting, i.e. become the active worker. No clientsClaim, so the
-      // current page stays on its old controller until it navigates.
+      // waiting. No clientsClaim needed — the switch below is what
+      // activation does to every page the registration controls.
       postMessage(message) {
         if (message?.type !== 'SKIP_WAITING') return
-        sessionStorage.setItem('e2e_sw_skipWaiting', String(Number(sessionStorage.getItem('e2e_sw_skipWaiting') || 0) + 1))
-        setTimeout(() => {
-          this.registration.active = this
-          this.registration.waiting = null
-          sessionStorage.setItem('e2e_sw_scenario', 'current')
-          this.state = 'activating'
-          this.emit('statechange')
-          this.state = 'activated'
-          this.emit('statechange')
-        }, 20)
+        bump(skipWaitingKey)
+        setTimeout(() => this.registration.activate(this), 20)
       }
     }
     class FakeRegistration extends Emitter {
@@ -72,11 +77,16 @@ async function installFakeServiceWorker(page, initialScenario) {
         this.installing = null
         this.pending = pending
       }
+      // As a browser does when update() finds a new sw.js: the worker is
+      // `installing` and updatefound has reached the page BEFORE the promise
+      // settles (Install: "Update Registration State" → "Resolve Job
+      // Promise"). The page therefore sees the install under way when
+      // update() resolves. The install itself finishes a little later; with
+      // an active worker in place the newcomer parks as waiting.
       update() {
-        window.__e2e_sw.update += 1
-        if (!this.pending) return Promise.resolve(this)
-        this.pending = false
-        setTimeout(() => {
+        bump(updateKey)
+        if (this.pending) {
+          this.pending = false
           this.installing = new FakeWorker('installing', this)
           this.emit('updatefound')
           setTimeout(() => {
@@ -85,15 +95,34 @@ async function installFakeServiceWorker(page, initialScenario) {
             this.waiting.state = 'installed'
             this.waiting.emit('statechange')
           }, 50)
-        }, 50)
+        }
         return Promise.resolve(this)
       }
+      // skipWaiting(): the worker becomes active and the registration
+      // reports it before the state events reach the page; and every page
+      // the registration controls — this one included — is switched to it
+      // (Activate step 8, `controllerchange`). A switched page goes on
+      // running the old build until it navigates.
+      activate(worker = this.waiting) {
+        this.active = worker
+        this.waiting = null
+        worker.state = 'activating'
+        worker.emit('statechange')
+        container.controller = worker
+        sessionStorage.setItem('e2e_sw_scenario', 'current')
+        worker.state = 'activated'
+        worker.emit('statechange')
+      }
+      // Another tab's SKIP_WAITING to the same waiting worker: the same
+      // activation, from elsewhere — this page is switched, not asked.
+      activatedElsewhere() { this.activate() }
     }
     const registration = new FakeRegistration((sessionStorage.getItem(scenarioKey) ?? initialScenario) === 'update')
-    window.__e2e_sw = { update: 0 }
+    container.controller = registration.current
+    window.__e2e_sw = { update: 0, registration }
     Object.defineProperty(navigator, 'serviceWorker', {
       configurable: true,
-      value: { controller: registration.current, getRegistration: async () => registration },
+      value: container,
     })
     // window.dataLayer survives the GTM snippet (it reuses an existing
     // array); mirror every push into sessionStorage so the entries pushed
@@ -105,7 +134,7 @@ async function installFakeServiceWorker(page, initialScenario) {
       return Array.prototype.push.apply(this, entries)
     }
     window.dataLayer = dataLayer
-  }, [SCENARIO_KEY, initialScenario])
+  }, [SCENARIO_KEY, initialScenario, UPDATE_COUNT_KEY, SKIP_WAITING_KEY])
 }
 
 async function fireVisibility(page, state) {
@@ -122,6 +151,8 @@ async function returnToTab(page) {
 
 const marker = (page) => page.evaluate(() => window.__appUpdateMarker ?? null)
 const dataLayerEntries = (page) => page.evaluate(() => JSON.parse(sessionStorage.getItem('e2e_dataLayer') || '[]'))
+const appUpdatedEvents = async (page) => (await dataLayerEntries(page)).filter((entry) => entry?.event === 'app_updated')
+const sessionCount = (page, key) => page.evaluate((k) => Number(sessionStorage.getItem(k) || 0), key)
 
 test.describe('A tab returning after a deploy runs the new build (issue #193)', () => {
   test.beforeEach(async ({ page }) => {
@@ -146,24 +177,67 @@ test.describe('A tab returning after a deploy runs the new build (issue #193)', 
     expect(await marker(page)).toBeNull()
     await waitForApiAndTable(page)
 
-    // What happened just before the reload.
-    expect(await page.evaluate(() => sessionStorage.getItem('e2e_sw_skipWaiting'))).toBe('1')
-    expect(await page.evaluate(() => sessionStorage.getItem(SCENARIO_KEY))).toBe('current')
-    const events = await dataLayerEntries(page)
-    expect(events.filter((entry) => entry?.event === 'app_updated')).toEqual([
+    // What happened just before the reload: one check, one SKIP_WAITING
+    // (the page asked), the stamp, and the event — its eventCallback is a
+    // function, which the sessionStorage mirror drops.
+    expect(await sessionCount(page, UPDATE_COUNT_KEY)).toBe(1)
+    expect(await sessionCount(page, SKIP_WAITING_KEY)).toBe(1)
+    expect(await page.evaluate((key) => sessionStorage.getItem(key), SCENARIO_KEY)).toBe('current')
+    expect(await appUpdatedEvents(page)).toEqual([
       { event: 'app_updated', refresh_trigger: 'tab_return' },
     ])
     const stamp = await page.evaluate((key) => Number(sessionStorage.getItem(key)), RELOAD_SESSION_KEY)
     expect(Number.isFinite(stamp) && stamp > 0).toBe(true)
 
-    // The reloaded page is on the new build: the next return is the plain
-    // issue #190 refresh — check runs, nothing to reload onto, marker kept.
+    // The reloaded page is on the new build, controlled by the new worker:
+    // the next return is the plain issue #190 refresh — check runs, nothing
+    // to reload onto, marker kept.
     await page.evaluate(() => { window.__appUpdateMarker = 'new build' })
     await returnToTab(page)
     await expect(page.locator('#swr-status')).toHaveText('✓ Updated', { timeout: 15000 })
     expect(await marker(page)).toBe('new build')
     expect(await page.evaluate(() => window.__e2e_sw.update)).toBe(1)
-    expect(await page.evaluate(() => sessionStorage.getItem('e2e_sw_skipWaiting'))).toBe('1')
+    expect(await sessionCount(page, SKIP_WAITING_KEY)).toBe(1)
+    expect(await appUpdatedEvents(page)).toHaveLength(1)
+  })
+
+  test('switched by another tab while hidden: the controller is no longer the one this page booted on — reload directly, no SKIP_WAITING, no update()', async ({ page }) => {
+    await installFakeServiceWorker(page, 'update')
+    await page.goto('')
+    await waitForApiAndTable(page)
+    await page.evaluate(() => { window.__appUpdateMarker = 'old build' })
+
+    // Away from the tab; another tab finds the worker and asks it to skip
+    // waiting. Its activation switches this page's controller too.
+    await fireVisibility(page, 'hidden')
+    await page.evaluate(() => { window.__e2e_sw.registration.update() })
+    await page.waitForFunction(() => window.__e2e_sw.registration.waiting?.state === 'installed')
+    await page.evaluate(() => { window.__e2e_sw.registration.activate() })
+    expect(await page.evaluate(() => navigator.serviceWorker.controller === window.__e2e_sw.registration.active)).toBe(true)
+
+    const navigation = page.waitForNavigation()
+    await fireVisibility(page, 'visible')
+    await navigation
+    expect(await marker(page)).toBeNull()
+    await waitForApiAndTable(page)
+
+    // This page never asked and never ran a check of its own: it read its
+    // controller, stamped, pushed, and reloaded once.
+    expect(await sessionCount(page, SKIP_WAITING_KEY)).toBe(0)
+    // (the one update() is the other tab's)
+    expect(await sessionCount(page, UPDATE_COUNT_KEY)).toBe(1)
+    expect(await appUpdatedEvents(page)).toEqual([
+      { event: 'app_updated', refresh_trigger: 'tab_return' },
+    ])
+
+    // Reloaded onto the new build and controlled by it: the next return is
+    // the plain issue #190 refresh.
+    await page.evaluate(() => { window.__appUpdateMarker = 'new build' })
+    await returnToTab(page)
+    await expect(page.locator('#swr-status')).toHaveText('✓ Updated', { timeout: 15000 })
+    expect(await marker(page)).toBe('new build')
+    expect(await sessionCount(page, SKIP_WAITING_KEY)).toBe(0)
+    expect(await appUpdatedEvents(page)).toHaveLength(1)
   })
 
   test('no new deploy: the check runs, then the issue #190 in-place refresh — no reload', async ({ page }) => {
@@ -176,8 +250,8 @@ test.describe('A tab returning after a deploy runs the new build (issue #193)', 
     await expect(page.locator('#swr-status')).toHaveText('✓ Updated', { timeout: 15000 })
     expect(await marker(page)).toBe('kept')
     expect(await page.evaluate(() => window.__e2e_sw.update)).toBe(1)
-    expect(await page.evaluate(() => sessionStorage.getItem('e2e_sw_skipWaiting'))).toBeNull()
-    expect((await dataLayerEntries(page)).filter((entry) => entry?.event === 'app_updated')).toHaveLength(0)
+    expect(await sessionCount(page, SKIP_WAITING_KEY)).toBe(0)
+    expect(await appUpdatedEvents(page)).toHaveLength(0)
   })
 
   test('loop guard: a reload within the guard window is skipped — the worker is not even asked — and the refresh runs', async ({ page }) => {
@@ -191,8 +265,11 @@ test.describe('A tab returning after a deploy runs the new build (issue #193)', 
     await returnToTab(page)
     await expect(page.locator('#swr-status')).toHaveText('✓ Updated', { timeout: 15000 })
     expect(await marker(page)).toBe('kept')
+    // The check did find the worker (installed, parked as waiting) — the
+    // guard, not a missed install, is what kept the reload from happening.
     expect(await page.evaluate(() => window.__e2e_sw.update)).toBe(1)
-    expect(await page.evaluate(() => sessionStorage.getItem('e2e_sw_skipWaiting'))).toBeNull()
-    expect((await dataLayerEntries(page)).filter((entry) => entry?.event === 'app_updated')).toHaveLength(0)
+    expect(await page.evaluate(() => window.__e2e_sw.registration.waiting?.state ?? null)).toBe('installed')
+    expect(await sessionCount(page, SKIP_WAITING_KEY)).toBe(0)
+    expect(await appUpdatedEvents(page)).toHaveLength(0)
   })
 })
