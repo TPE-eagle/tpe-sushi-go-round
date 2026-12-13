@@ -70,9 +70,9 @@ test.describe('Arrivals board — ATA column + sortable headers (issue #182)', (
   test.beforeEach(async ({ page }) => {
     await blockGoogleAnalytics(page)
     await setupMockApiRoute(page, ARRIVALS())
-    // Freeze at 11:00 UTC+8 so the search cutoff (now − 40 min, issue #160)
-    // keeps every fixture row and the 16:00 next-day gate stays shut,
-    // whatever hour CI runs.
+    // Freeze at 11:00 UTC+8 so the frozen-clock search stays deterministic
+    // (BR113, revised to 10:24, reads as already arrived; CI100 as ahead)
+    // and the 16:00 next-day gate stays shut, whatever hour CI runs.
     await page.clock.setFixedTime(fixedAtUtc8(11, 0))
   })
 
@@ -269,17 +269,20 @@ test.describe('Arrivals board — ATA column + sortable headers (issue #182)', (
 
     const rows = arrivals.locator('tbody tr')
     await expect(rows).toHaveCount(2)
-    await expect(rows.nth(0).locator('td')).toHaveText(['BR113', 'Tokyo', 'C1', '05', '10:24'])
-    await expect(rows.nth(1).locator('td')).toHaveText(['CI100', 'Hong Kong', 'D1', '01', '11:00'])
+    // Relevance order with the issue #195 tiebreak: CI100 (11:00, still
+    // ahead) before BR113 (revised to 10:24, already arrived — an "Arrived"
+    // chip on its flight cell, carousel kept).
+    await expect(rows.nth(0).locator('td')).toHaveText(['CI100', 'Hong Kong', 'D1', '01', '11:00'])
+    await expect(rows.nth(1).locator('td')).toHaveText(['BR113Arrived', 'Tokyo', 'C1', '05', '10:24'])
 
     const departures = page.locator('#search-results table.search-table.board-departures')
     await expect(departures.locator('thead th')).toHaveText(['Flight Number', 'Destination', 'Terminal', 'Gate', 'Return Gate'])
-    // Departures search applies the #160 now-cutoff with no −40 min slack
-    // (11:00 at the frozen clock), so BR113 — already departed at 10:24 — is
-    // hidden there; CI100 (11:00) stays and keeps its Terminal column.
-    await expect(departures.locator('tbody tr')).toHaveCount(1)
-    await expect(departures.locator('tbody tr td:first-child')).toHaveText(['CI100'])
-    await expect(departures.locator('tbody tr td:nth-child(3)')).toHaveText(['T1'])
+    // The same rows as departures (the mock re-tags them): BR113 — already
+    // departed at 10:24 — is a result too (issue #195 removed the #160
+    // cutoff), after the still-ahead CI100; both keep the Terminal column.
+    await expect(departures.locator('tbody tr')).toHaveCount(2)
+    await expect(departures.locator('tbody tr td:first-child')).toHaveText(['CI100', 'BR113Departed'])
+    await expect(departures.locator('tbody tr td:nth-child(3)')).toHaveText(['T1', 'T1'])
   })
 })
 

@@ -299,8 +299,14 @@ function rankFlightMatch(flight, queryDigits, contains) {
 //   ranked after every exact/prefix hit. Off by default — the caller widens
 //   only when the narrow match is empty (see searchFlights).
 //
+// Issue #195 — within one tier, flights that have NOT yet arrived or
+// departed come before the ones that already have (a tiebreak between the
+// tier and the airline / number order, so relevance still leads): the "my
+// next flight" intent behind the #160 cutoff, kept as an ordering now that
+// the cutoff no longer removes rows. `now` defaults to the real clock.
+//
 // Returns every match sorted; the caller applies the display cap.
-export function matchFlights(flights, query, todayStr, contains = false) {
+export function matchFlights(flights, query, todayStr, contains = false, now = new Date()) {
     const queryDigits = flightDigits(normalizeFlightQuery(query));
     if (!queryDigits) return []; // empty or all zeros — nothing usable
 
@@ -314,6 +320,8 @@ export function matchFlights(flights, query, todayStr, contains = false) {
             // matches, which float above mere "contains" matches.
             const diff = rankOf(a) - rankOf(b);
             if (diff !== 0) return diff;
+            const gone = Number(alreadyFlown(a, now)) - Number(alreadyFlown(b, now));
+            if (gone !== 0) return gone;
             if (a.ACode !== b.ACode) return a.ACode < b.ACode ? -1 : 1;
             return (parseInt(flightDigits(a.FlightNo), 10) || 0) - (parseInt(flightDigits(b.FlightNo), 10) || 0);
         });
@@ -343,37 +351,59 @@ export function codeshareMatchLabel(flight, query) {
     return best?.designator ?? null;
 }
 
+// Cancelled row: Memo carries 取消 / cancelled (the API's own wording; a
+// null Memo in the wild is simply "not cancelled"). The same test as the
+// board's cancelled drop.
+export function isCancelledFlight(flight) {
+    const memo = String(flight?.Memo ?? '').toLowerCase();
+    return memo.includes('取消') || memo.includes('cancelled');
+}
+
+// Issue #195 — whether a today row has already arrived (A) or departed (D):
+// its effective time — RDate/RTime when both exist, else ODate/OTime, parsed
+// as UTC+8 exactly like filterFlightsByTime — is strictly before `now`.
+// Purely time-based, and it abstains: a missing or unparseable time is never
+// "flown". This replaces the #160 cutoff (filterFutureFlights): the same
+// effective-time rule now ORDERS and MARKS rows instead of removing them, so
+// a flight's carousel or return gate stays on screen after it has operated.
+export function alreadyFlown(flight, now = new Date()) {
+    const revised = flight.RDate && flight.RTime;
+    const dateStr = revised ? flight.RDate : flight.ODate;
+    const timeStr = revised ? flight.RTime : flight.OTime;
+    if (!dateStr || !timeStr) return false;
+    const effective = new Date(`${String(dateStr).replace(/\//g, '-')}T${timeStr}+08:00`);
+    if (Number.isNaN(effective.getTime())) return false;
+    return effective < now;
+}
+
 // Issue #189 — one store's search answer.
 //
-// hits: the exact/prefix matches that have not passed the cutoff (all of
-//   them when `cutoff` is off).
-// contains: rows whose number merely CONTAINS the query, cutoff-bound.
-//   pickSearchHits shows them only when no store has a direct match left —
-//   "narrow wins" keeps a short query from suddenly listing every number
-//   with those digits in the middle.
-// flown: the exact/prefix matches the cutoff removed — a familiar number
-//   that shows nothing is almost always a flight that already went. Reported
-//   only when no direct match survived; always empty with `cutoff` off.
-export function searchFlights(flights, query, todayStr, { now = new Date(), cutoff = true } = {}) {
-    const keep = (rows) => (cutoff ? filterFutureFlights(rows, now) : rows);
-    const direct = matchFlights(flights, query, todayStr);
-    const visible = keep(direct);
+// hits: every exact/prefix match, arrived / departed ones included (issue
+//   #195 — the #160 cutoff is gone), not-yet-flown ones first inside each
+//   tier (see matchFlights).
+// contains: rows whose number merely CONTAINS the query. pickSearchHits
+//   shows them only when no store has a direct match — "narrow wins" keeps
+//   a short query from suddenly listing every number with those digits in
+//   the middle.
+// cancelledGone: the one kind of direct match still held back — a CANCELLED
+//   row whose time has passed has no gate, carousel or return gate to show,
+//   so the renderer says "cancelled" instead (flownCancelled, kept from the
+//   cutoff days). Reported only when no other direct match survived.
+export function searchFlights(flights, query, todayStr, { now = new Date() } = {}) {
+    const showable = (flight) => !(isCancelledFlight(flight) && alreadyFlown(flight, now));
+    const direct = matchFlights(flights, query, todayStr, false, now);
+    const live = direct.filter(showable);
     return {
-        // Exact/prefix matches still ahead (all of them when `cutoff` is off).
-        hits: visible,
+        hits: live,
         // Numbers that merely CONTAIN the query — computed only when this
-        // store has no direct match left, the one state in which
-        // pickSearchHits can ever use them — and never for a single digit
-        // (review F3): with no "7xx" left, "7" would list 20 arbitrary rows
-        // whose number merely happens to contain a 7. A one-digit query then
-        // gets the flown rows or the plain empty state.
-        contains: visible.length || flightDigits(normalizeFlightQuery(query)).length < 2
+        // store has no direct match, the one state in which pickSearchHits
+        // can ever use them — and never for a single digit (review F3): with
+        // no "7xx" at all, "7" would list 20 arbitrary rows whose number
+        // merely happens to contain a 7.
+        contains: live.length || flightDigits(normalizeFlightQuery(query)).length < 2
             ? []
-            : keep(matchFlights(flights, query, todayStr, true)),
-        // What the cutoff removed — reported only when no direct match
-        // survived, because only then is it the whole reason today's answer
-        // is not the usual one.
-        flown: cutoff && !visible.length ? direct : [],
+            : matchFlights(flights, query, todayStr, true, now).filter(showable),
+        cancelledGone: live.length ? [] : direct.filter(flight => !showable(flight)),
     };
 }
 
@@ -388,44 +418,6 @@ export function pickSearchHits(searches) {
     return searches.flatMap(search => (widened ? search.contains : search.hits));
 }
 
-// Issue #160 — search cutoff. The board filters by a forward time window
-// (filterFlightsByTime in main.js), but the search path consumed the full-day
-// store with a date-only check, so a 22:00 query still surfaced the 07:00
-// arrival from that same morning. Search intent is "my next flight", but the
-// lower bound is the board window's START for the row's mode — NOT `now`
-// (owner decision 2026-09-17T14:50Z): a flight that landed or departed minutes
-// ago must stay findable for pickup lookups. windowStartForMode mirrors
-// getTimeWindow/getTimeWindowConfig in main.js: round now down to the nearest
-// 10 minutes, arrivals (A) start 40 minutes BEFORE the rounded time,
-// departures (D) AT it. There is deliberately NO upper bound — today's
-// not-yet-flown rows must stay visible all day, and tomorrow's matches never
-// reach this filter.
-//
-// Effective time = revised RDate/RTime when BOTH parts exist, else the
-// scheduled ODate/OTime (the repo's all-or-nothing R-pair convention, parsed
-// as UTC+8 exactly like filterFlightsByTime / boardTomorrowRows). Cancelled
-// rows go through the same check — a cancellation from before the window
-// start is useless when looking for the next flight (owner decision, issue
-// #160). A row whose time is missing or unparseable abstains (kept): the
-// cutoff only removes flights it can positively place before the window start.
-function windowStartForMode(mode, now) {
-    const rounded = new Date(now.getTime());
-    rounded.setMinutes(Math.floor(rounded.getMinutes() / 10) * 10, 0, 0);
-    return new Date(rounded.getTime() + (mode === 'A' ? -40 : 0) * 60 * 1000);
-}
-
-export function filterFutureFlights(flights, now = new Date()) {
-    const isBeforeWindowStart = (flight) => {
-        const revised = flight.RDate && flight.RTime;
-        const dateStr = revised ? flight.RDate : flight.ODate;
-        const timeStr = revised ? flight.RTime : flight.OTime;
-        if (!dateStr || !timeStr) return false;
-        const effective = new Date(`${String(dateStr).replace(/\//g, '-')}T${timeStr}+08:00`);
-        if (Number.isNaN(effective.getTime())) return false;
-        return effective < windowStartForMode(flight.AState, now);
-    };
-    return flights.filter(flight => !isBeforeWindowStart(flight));
-}
 
 /**
  * Parse API response and apply all filtering logic

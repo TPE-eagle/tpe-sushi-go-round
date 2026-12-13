@@ -23,8 +23,8 @@ const MIRRORED = [
     'codeshareMatchLabel',
     'searchFlights',
     'pickSearchHits',
-    'windowStartForMode',
-    'filterFutureFlights',
+    'isCancelledFlight',
+    'alreadyFlown',
 ]
 
 const FILES = { utils: 'src/utils/flightUtils.js', app: 'main.js' }
