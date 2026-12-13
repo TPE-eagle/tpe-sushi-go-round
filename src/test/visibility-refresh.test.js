@@ -17,6 +17,8 @@ import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest'
 const BOOT_INSTANT = '2026-12-12T11:00:00+08:00'
 const DEBOUNCE_MS = 1000
 const UPDATING = '🔄 Updating...'
+const UPDATED = '✓ Updated'
+const UPDATED_DISMISS_MS = 3000
 const FLIGHT_API = 'https://www.taoyuan-airport.com/api/api/flight/a_flight'
 
 function todayUTC8(now) {
@@ -147,6 +149,9 @@ describe('returning to the tab refreshes in place (issue #190)', () => {
         await settleAll(() => [flight('BR', '100', { Gate: 'C1' })])
         expect(boardTable().classList.contains('board-arrivals')).toBe(true)
         expect(output().textContent).toContain('BR100')
+        // A cold load is not a return: no confirmation capsule, no event.
+        expect(statusText()).toBeNull()
+        expect(window.dataLayer).toBeUndefined()
     })
 
     afterAll(() => {
@@ -180,8 +185,15 @@ describe('returning to the tab refreshes in place (issue #190)', () => {
         expect(reload).not.toHaveBeenCalled()
         expect(output().textContent).toContain('C9')
         expect(output().textContent).not.toContain('C1')
-        expect(statusText()).toBeNull()
         expect(boardTable().classList.contains('table-pop-up')).toBe(false)
+
+        // Owner request on PR #192 — the swap is confirmed on the same capsule
+        // for 3 s, then it clears by itself.
+        expect(statusText()).toBe(UPDATED)
+        await vi.advanceTimersByTimeAsync(UPDATED_DISMISS_MS - 1)
+        expect(statusText()).toBe(UPDATED)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(statusText()).toBeNull()
     })
 
     it('ignores a hidden event, and collapses rapid returns into one request', async () => {
@@ -216,6 +228,8 @@ describe('returning to the tab refreshes in place (issue #190)', () => {
         // The board stood untouched throughout; settle the one request.
         expect(output().innerHTML).toBe(before)
         await settleAll(() => [flight('BR', '100', { Gate: 'C9' })])
+        expect(statusText()).toBe(UPDATED)
+        await vi.advanceTimersByTimeAsync(UPDATED_DISMISS_MS)
         expect(statusText()).toBeNull()
     })
 
@@ -258,6 +272,8 @@ describe('returning to the tab refreshes in place (issue #190)', () => {
         expect(searchResults().querySelectorAll('table')).toHaveLength(2)
         expect(searchResults().textContent).toContain('D9')
         expect(searchResults().textContent).not.toContain('D1')
+        // The confirmation shows under the open search too.
+        expect(statusText()).toBe(UPDATED)
 
         // A query that matches nothing is NOT closed by the return: #166's
         // auto-close is armed by a reload-restore or a pull-to-refresh, and
@@ -379,6 +395,8 @@ describe('returning to the tab refreshes in place (issue #190)', () => {
             // Same again with NO entry at all (the midnight case).
             delete entries[cacheKey]
             await settleAll(() => [flight('BR', '100', { Gate: 'C9' })])
+            expect(statusText()).toBe(UPDATED)
+            await vi.advanceTimersByTimeAsync(UPDATED_DISMISS_MS)
             expect(statusText()).toBeNull()
             const beforeSecond = output().innerHTML
             await returnToTab()
@@ -386,9 +404,73 @@ describe('returning to the tab refreshes in place (issue #190)', () => {
             expect(output().innerHTML).toBe(beforeSecond)
             expect(output().querySelector('.blinking-text')).toBeNull()
             await settleAll(() => [flight('BR', '100', { Gate: 'C9' })])
+            expect(statusText()).toBe(UPDATED)
+            await vi.advanceTimersByTimeAsync(UPDATED_DISMISS_MS)
+            expect(statusText()).toBeNull()
+
+            // The cache-first paint path is not a return: the online event
+            // repaints from the entry the return just wrote and revalidates —
+            // no confirmation capsule when that lands.
+            window.dispatchEvent(new Event('online'))
+            expect(statusText()).toBe(UPDATING)
+            await settleAll(() => [flight('BR', '100', { Gate: 'C9' })])
             expect(statusText()).toBeNull()
         } finally {
             window.history.replaceState(null, '', '/')
         }
+    })
+
+    it('reports one board_refreshed event per finished return — ok and stale — and none for a cancelled debounce', async () => {
+        const events = () => (window.dataLayer ?? []).filter(entry => entry?.event === 'board_refreshed')
+        const seenSoFar = events().length
+        const fetchesSoFar = fetchStub.mock.calls.length
+
+        // Away for 5 s; back; the request lands 300 ms past the debounce.
+        setVisibility('hidden')
+        document.dispatchEvent(new Event('visibilitychange'))
+        await vi.advanceTimersByTimeAsync(5000)
+        setVisibility('visible')
+        document.dispatchEvent(new Event('visibilitychange'))
+        await vi.advanceTimersByTimeAsync(DEBOUNCE_MS + 300)
+        pending()[0].resolve([flight('BR', '100', { Gate: 'C9' })])
+        await flush()
+        expect(events().slice(seenSoFar)).toEqual([{
+            event: 'board_refreshed',
+            refresh_trigger: 'tab_return',
+            refresh_result: 'ok',
+            elapsed_ms: DEBOUNCE_MS + 300,
+            hidden_ms: 5000,
+        }])
+
+        // A failure that keeps the old board is `stale` — reported once too.
+        const seenAfterOk = events().length
+        await returnToTab()
+        pending()[0].fail()
+        await flush()
+        expect(events().slice(seenAfterOk)).toEqual([{
+            event: 'board_refreshed',
+            refresh_trigger: 'tab_return',
+            refresh_result: 'stale',
+            elapsed_ms: DEBOUNCE_MS,
+            hidden_ms: 0,
+        }])
+
+        // A hidden event inside the debounce cancels the refresh: no
+        // request, no event.
+        const seenAfterStale = events().length
+        setVisibility('visible')
+        document.dispatchEvent(new Event('visibilitychange'))
+        await vi.advanceTimersByTimeAsync(400)
+        setVisibility('hidden')
+        document.dispatchEvent(new Event('visibilitychange'))
+        await vi.advanceTimersByTimeAsync(DEBOUNCE_MS * 2)
+        expect(fetchStub.mock.calls.length).toBe(fetchesSoFar + 2)
+        expect(events()).toHaveLength(seenAfterStale)
+
+        // Not a return, not an event: a plain fetchData() never reports.
+        window.dispatchEvent(new Event('online'))
+        await settleAll(() => [flight('BR', '100', { Gate: 'C9' })])
+        expect(events()).toHaveLength(seenAfterStale)
+        expect(statusText()).toBeNull()
     })
 })

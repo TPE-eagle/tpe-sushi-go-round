@@ -100,6 +100,11 @@ async function returnToTab(page) {
   await fireVisibility(page, 'visible')
 }
 
+// The return-to-tab analytics event (owner request on PR #192) is pushed to
+// window.dataLayer, which the GTM snippet in index.html creates even with
+// gtag itself blocked.
+const tabReturnEvents = (page) => page.evaluate(() => (window.dataLayer ?? []).filter((entry) => entry?.event === 'board_refreshed'))
+
 test.describe('Returning to the tab refreshes in place (issue #190)', () => {
   test.beforeEach(async ({ page }) => {
     await blockGoogleAnalytics(page)
@@ -189,7 +194,15 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     refresh.release()
     await expect(departuresResults).toContainText('G9', { timeout: 8000 })
     await expect(departuresResults).not.toContainText('C1')
-    await expect(page.locator('#swr-status')).toBeHidden()
+    // The swap is confirmed on the same capsule for ~3 s (owner request on
+    // PR #192), then it clears by itself — no tap. One analytics event rode
+    // along: a tab_return that ended in `ok`, its durations numeric.
+    await expect(page.locator('#swr-status')).toHaveText('✓ Updated')
+    const [refreshed] = await tabReturnEvents(page)
+    expect(refreshed).toMatchObject({ event: 'board_refreshed', refresh_trigger: 'tab_return', refresh_result: 'ok' })
+    expect(refreshed.elapsed_ms).toBeGreaterThanOrEqual(1000) // the debounce is part of the return
+    expect(refreshed.hidden_ms).toBeGreaterThanOrEqual(0)
+    await expect(page.locator('#swr-status')).toBeHidden({ timeout: 6000 })
     expect(await page.evaluate(() => window.__popUps)).toBe(0)
     expect(await page.evaluate(() => window.__tabMarker)).toBe('kept')
     expect(await page.evaluate(() => window.scrollY)).toBe(500)
@@ -230,6 +243,7 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     await page.waitForTimeout(500)
     expect(requests).toHaveLength(2)
     await expect(page.locator('#output table tbody tr')).toHaveCount(3)
+    await expect(page.locator('#swr-status')).toHaveText('✓ Updated')
     await expect(page.locator('#swr-status')).toBeHidden()
 
     // Back inside the debounce and gone again: nothing is on screen, so the
@@ -252,6 +266,7 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     const before = requests.length
     await returnToTab(page)
     await expect.poll(() => requests.length).toBeGreaterThan(before)
+    await expect(page.locator('#swr-status')).toHaveText('✓ Updated')
     await expect(page.locator('#swr-status')).toBeHidden({ timeout: 8000 })
     // Issue #166's auto-close arms on a reload-restore or a pull-to-refresh;
     // a return to the tab is neither, so the bar and the query stay.
@@ -270,6 +285,8 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     await returnToTab(page)
     await expect(page.locator('#swr-status')).toHaveText('Showing data from 0 min ago', { timeout: 8000 })
     expect(requests).toHaveLength(2)
+    // The event says the return ended in `stale` — nothing confirming here.
+    expect(await tabReturnEvents(page)).toEqual([expect.objectContaining({ refresh_trigger: 'tab_return', refresh_result: 'stale' })])
     // Old data still up; no error panel, no loading state.
     await expect(page.locator('#output table tbody tr')).toHaveCount(3)
     await expect(page.locator('#output table tbody tr').first()).toContainText('BR100')
@@ -293,6 +310,7 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     await expect(page.locator('#output table tbody tr')).toHaveCount(3)
 
     await expect(page.locator('#swr-status')).toHaveText('Showing data from 0 min ago', { timeout: 20000 })
+    expect(await tabReturnEvents(page)).toEqual([expect.objectContaining({ refresh_trigger: 'tab_return', refresh_result: 'stale' })])
     await expect(page.locator('#output table tbody tr')).toHaveCount(3)
     await expect(page.locator('#output table tbody tr').first()).toContainText('BR100')
     await expect(page.locator('#output .empty-state')).toHaveCount(0)
@@ -333,6 +351,7 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     await expect(page.locator('.blinking-text')).toHaveCount(0)
     holds[0].release()
     await expect(page.locator('#output table tbody tr').first()).toContainText('G9', { timeout: 8000 })
+    await expect(page.locator('#swr-status')).toHaveText('✓ Updated')
     await expect(page.locator('#swr-status')).toBeHidden()
     expect(requests).toHaveLength(2)
 
@@ -344,6 +363,7 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     await expect(page.locator('#output table tbody tr')).toHaveCount(3)
     await expect(page.locator('.blinking-text')).toHaveCount(0)
     holds[1].release()
+    await expect(page.locator('#swr-status')).toHaveText('✓ Updated', { timeout: 8000 })
     await expect(page.locator('#swr-status')).toBeHidden({ timeout: 8000 })
     expect(requests).toHaveLength(3)
     await expect(page.locator('#output table tbody tr')).toHaveCount(3)

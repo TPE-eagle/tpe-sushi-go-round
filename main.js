@@ -41,6 +41,10 @@ const REFRESH_DELAY = 1500;
 // Issue #149 — the stale "N min ago" capsule auto-dismisses after this long;
 // it explains the moment of a failed refresh, it is not a permanent fixture.
 const SWR_STALE_DISMISS_MS = 8000;
+// Issue #190 (owner request on PR #192) — the "✓ Updated" confirmation after
+// a return-to-tab swap is a glance-level acknowledgement, not an explanation:
+// it clears sooner than the stale label so it never sits over the board.
+const SWR_UPDATED_DISMISS_MS = 3000;
 // Issue #145 — A↔D toggle fast path: when the other direction's cache is
 // younger than this, render it directly and skip the network entirely (the
 // board is then at most 2 min stale, and visibilitychange / online /
@@ -184,16 +188,24 @@ let boardHasData = false;
 let boardDataAt = null;
 // Issue #190 — pending return-to-tab refresh (the debounce above).
 let visibilityRefreshTimer = null;
+// Issue #190 (owner request on PR #192) — when the tab last went hidden;
+// feeds hidden_ms of the board_refreshed event. null until the page has seen
+// a hidden event (a tab opened in the background never does) — see
+// trackBoardRefreshed.
+let tabHiddenAt = null;
 // Issue #141 — current SWR indicator state ({ kind: 'updating' } while a
 // background revalidation runs, { kind: 'stale', timestamp } when the
 // revalidation failed and the board is showing cached data, { kind: 'error'
-// } when a forced refresh failed with the previous board kept on screen).
+// } when a forced refresh failed with the previous board kept on screen,
+// { kind: 'updated' } for the short confirmation after a return-to-tab
+// swap — issue #190, owner request on PR #192).
 // Kept as state (not just DOM text) so a language switch can re-translate
 // the label; every kind clears on the next fetchData() entry / success.
 let swrStatusState = null;
-// Issue #149 — pending auto-dismiss timer for the stale capsule (see
-// SWR_STALE_DISMISS_MS). Cancelled on every new state so a refresh or a
-// language switch re-arms it instead of stacking timers.
+// Issue #149 — pending auto-dismiss timer for the stale and updated capsules
+// (see SWR_STALE_DISMISS_MS / SWR_UPDATED_DISMISS_MS). Cancelled on every new
+// state so a refresh or a language switch re-arms it instead of stacking
+// timers.
 let swrStatusDismissTimer = null;
 // Issue #142 — lazy next-day search store. From 16:00 UTC+8 (owner decision:
 // +8h just crosses midnight, and the morning flights a night search targets
@@ -253,6 +265,7 @@ const translations = {
         "refreshing": "🔄 正在重新整理...",
         "releaseToRefresh": "放開以重新整理",
         "updating": "🔄 更新中...",
+        "updated": "✓ 已更新",
         "staleShown": "顯示 {min} 分鐘前的資料",
         "error": "查詢失敗，請稍後再試。",
         "flightsInWindow": "時段內 {aname} 共 {n} 班",
@@ -382,6 +395,7 @@ const translations = {
         "refreshing": "🔄 Refreshing...",
         "releaseToRefresh": "Release to refresh",
         "updating": "🔄 Updating...",
+        "updated": "✓ Updated",
         "staleShown": "Showing data from {min} min ago",
         "error": "Query failed, please try again later.",
         "flightsInWindow": "{n} {aname} flight(s) in this time window",
@@ -509,6 +523,7 @@ const translations = {
         "refreshing": "🔄 再読み込み中...",
         "releaseToRefresh": "離して更新",
         "updating": "🔄 更新中...",
+        "updated": "✓ 更新しました",
         "staleShown": "{min} 分前のデータを表示中",
         "error": "クエリに失敗しました。後でもう一度やり直してください。",
         "flightsInWindow": "この時間帯の{aname}便は {n} 便",
@@ -1275,9 +1290,16 @@ async function fetchFlightDataPost(postData, acceptLanguageHeader) {
 // (auto-dismissing) instead of raising an error, and an open search is
 // neither closed (#166 arms on pull-to-refresh only) nor blanked into its
 // "loading" line — its results simply re-render when the new data lands.
+// After a swap over a board that was already up the capsule confirms with
+// "✓ Updated" for a few seconds, and every finished return-to-tab refresh
+// reports one board_refreshed event to the dataLayer (owner request on
+// PR #192).
 function fetchData(options = {}) {
     const forceRefresh = options?.forceRefresh === true;
     const background = options?.background === true;
+    // The tab return this refresh answers ({ hiddenAt, returnedAt }) — present
+    // on the background path only; see trackBoardRefreshed.
+    const tabReturn = background ? options?.tabReturn ?? null : null;
     // Both paths bypass the cache-first paint and never blank the board.
     const forced = forceRefresh || background;
     const allowFreshCacheSkip = options?.allowFreshCacheSkip === true;
@@ -1465,6 +1487,10 @@ function fetchData(options = {}) {
         // forced layout while #output is being rewritten) must not send the
         // user back to the top: restore the offset the swap started from.
         const scrollY = window.scrollY;
+        // Owner request on PR #192 — the "✓ Updated" confirmation is for a
+        // swap over a board that was already up, never a first load or a
+        // cache-first paint. Read before processFetchedData sets boardHasData.
+        const swappedInPlace = background && boardHasData;
         // Issue #141 — a background swap over an already-painted board
         // skips the pop-up animation (the paint never left).
         processFetchedData(data, { animate: !paintedFromCache && !background, fetchedAt: landedAt });
@@ -1474,7 +1500,12 @@ function fetchData(options = {}) {
             window.scrollTo({ top: scrollY, left: 0, behavior: 'instant' });
         }
         mainDataReadyForToken = requestToken;
-        setSwrStatus(null);
+        if (swappedInPlace) {
+            setSwrStatus({ kind: 'updated' });
+        } else {
+            setSwrStatus(null);
+        }
+        trackBoardRefreshed(tabReturn, 'ok');
     })
     .catch(error => {
         // Issue #39 — same staleness guard as the success path: nobody is
@@ -1501,8 +1532,12 @@ function fetchData(options = {}) {
         if (background && boardHasData) {
             setSwrStatus({ kind: 'stale', timestamp: boardDataAt ?? Date.now() });
             if (!isOnline()) updateOfflineBanner(boardDataAt);
+            trackBoardRefreshed(tabReturn, 'stale');
             return;
         }
+        // Issue #190 — a return-to-tab refresh with no board to keep ends in
+        // the error below: report it as such.
+        if (background) trackBoardRefreshed(tabReturn, 'error');
 
         // Issue #141 — a forced refresh failed but the board already shows
         // the previous cycle: keep it (it was never cleared on this path)
@@ -1835,12 +1870,16 @@ function setSwrStatus(state) {
     }
     // Issue #149 — the stale label auto-dismisses: it exists to explain the
     // moment of a failed refresh, not to sit over the title forever (any new
-    // fetchData cycle or state change cancels/re-arms the timer).
-    if (state && state.kind === 'stale') {
+    // fetchData cycle or state change cancels/re-arms the timer). The "✓
+    // Updated" confirmation (issue #190 follow-up) clears even sooner.
+    const dismissAfter = state?.kind === 'stale' ? SWR_STALE_DISMISS_MS
+        : state?.kind === 'updated' ? SWR_UPDATED_DISMISS_MS
+        : null;
+    if (dismissAfter !== null) {
         swrStatusDismissTimer = setTimeout(() => {
             swrStatusDismissTimer = null;
             setSwrStatus(null);
-        }, SWR_STALE_DISMISS_MS);
+        }, dismissAfter);
     }
     renderSwrStatus();
 }
@@ -1854,12 +1893,38 @@ function renderSwrStatus() {
         return;
     }
     const t = translations[currentLanguage];
-    el.innerText = swrStatusState.kind === 'stale'
+    const kind = swrStatusState.kind;
+    el.innerText = kind === 'stale'
         ? t['staleShown'].replace('{min}', cacheAgeMinutes(swrStatusState.timestamp))
-        : swrStatusState.kind === 'error'
+        : kind === 'error'
             ? t['error']
-            : t['updating'];
+            : kind === 'updated'
+                ? t['updated']
+                : t['updating'];
     el.hidden = false;
+}
+
+// Issue #190 (owner request on PR #192) — one analytics event per finished
+// return-to-tab refresh: `ok` swapped new data in, `stale` kept the old board
+// after a failure or the 15s abort, `error` failed with nothing to keep.
+// Just the push — tracking itself lives in GTM (index.html); nothing here
+// touches gtag/GA. A refresh the 1s debounce cancelled never fetches, so it
+// never reports; nor does one a newer cycle superseded (that cycle owns the
+// outcome). elapsed_ms runs from the visible event (debounce included) to
+// the swap or failure; hidden_ms from the hidden event before it — or, for
+// a tab that was hidden from the start and so never fired one, from
+// navigation start.
+function trackBoardRefreshed(tabReturn, result) {
+    if (!tabReturn) return;
+    const navigationStart = Number.isFinite(performance?.timeOrigin) ? performance.timeOrigin : null;
+    const hiddenSince = tabReturn.hiddenAt ?? navigationStart;
+    (window.dataLayer = window.dataLayer || []).push({
+        event: 'board_refreshed',
+        refresh_trigger: 'tab_return',
+        refresh_result: result,
+        elapsed_ms: Math.max(0, Date.now() - tabReturn.returnedAt),
+        hidden_ms: hiddenSince === null ? null : Math.round(Math.max(0, tabReturn.returnedAt - hiddenSince)),
+    });
 }
 
 // Issue #88 — shared test-hostname guard: time filtering is skipped on
@@ -3309,13 +3374,16 @@ function setupEventListeners() {
             // refresh.
             clearTimeout(visibilityRefreshTimer);
             visibilityRefreshTimer = null;
+            tabHiddenAt = Date.now();
             return;
         }
-        // Debounce so rapid tab flips collapse into one request.
+        // Debounce so rapid tab flips collapse into one request. The hidden /
+        // return instants ride along for the board_refreshed event.
+        const returnedAt = Date.now();
         clearTimeout(visibilityRefreshTimer);
         visibilityRefreshTimer = setTimeout(() => {
             visibilityRefreshTimer = null;
-            fetchData({ background: true });
+            fetchData({ background: true, tabReturn: { hiddenAt: tabHiddenAt, returnedAt } });
         }, VISIBILITY_REFRESH_DEBOUNCE_MS);
     });
 
