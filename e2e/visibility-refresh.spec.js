@@ -17,8 +17,9 @@ import { blockGoogleAnalytics, fixedAtUtc8, getCurrentUTC8Date, requestAState } 
 const FLIGHT_API = 'https://www.taoyuan-airport.com/api/api/flight/a_flight'
 
 // A tall board, so the page really scrolls. Times are fixed late-afternoon
-// instants; with the page clock pinned to 11:00 they are always "still
-// ahead" of the search's now-cutoff (issue #160).
+// instants; with the page clock starting at 11:00 (it then runs for a few
+// seconds) they are always "still ahead" of the search's now-cutoff (issue
+// #160).
 function boardRows(count, gate) {
   const date = getCurrentUTC8Date()
   return Array.from({ length: count }, (_, i) => ({
@@ -110,8 +111,14 @@ test.describe('Returning to the tab refreshes in place (issue #190)', () => {
     await blockGoogleAnalytics(page)
     // Same daytime pin as the other specs: out of the 22:10-24:00 UTC+8
     // window in which the board adds a next-day request (issue #145), so
-    // request counts mean what they say.
-    await page.clock.setFixedTime(fixedAtUtc8(11, 0))
+    // request counts mean what they say. Unlike them the clock is SET, not
+    // FIXED: Date.now() starts at 11:00 and then runs. board_refreshed
+    // measures the return with Date.now() deltas, and a frozen clock makes
+    // every one of them 0 — the main scenario asserts the 1s debounce is
+    // inside elapsed_ms. A few seconds of drift around 11:00 touch none of
+    // the other pins: far from the 22:10 window, far from midnight, and the
+    // 31-minute-old cache entry is aged against the page's own clock.
+    await page.clock.setSystemTime(fixedAtUtc8(11, 0))
   })
 
   test('no reload: mode, scroll, the open search and its results stay; the swap is silent; a manual reload still starts on arrivals', async ({ page }) => {
