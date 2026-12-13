@@ -206,6 +206,10 @@ const SEARCH_SESSION_KEY = 'tpe_flight_search';
 // of rows in the board slot. Exact matches sort first, so a fully typed
 // flight number is never hidden by the cap.
 const SEARCH_RESULT_CAP = 20;
+// Issue #189 — what an unloaded store contributes to pickSearchHits: no
+// rows in either mode, so it never tips a query one way or the other.
+// Read-only — searchFlights always returns fresh arrays.
+const NO_SEARCH_RESULT = Object.freeze({ hits: [], contains: [], flown: [] });
 
 // About drawer — install prompt capture (issue #46). Non-null only between
 // a captured `beforeinstallprompt` and either a resolved `.userChoice` or an
@@ -281,6 +285,12 @@ const translations = {
             "countBoth": "到達 {a} 班、出發 {d} 班",
             "noMatch": "今天（{date}）沒有 {query} 這班。只查得到當天航班。",
             "noMatchWithTomorrow": "今明兩日皆無此航班。",
+            "noMatchHint": "可換個寫法再試，例如只打數字。",
+            "flownArrived": "班號 {query} 開頭的班機今天已抵達。",
+            "flownDeparted": "班號 {query} 開頭的班機今天已出發。",
+            "flownBoth": "班號 {query} 開頭的班機今天已抵達／出發。",
+            "flownCancelled": "班號 {query} 開頭的班機今天已取消。",
+            "codeshare": "共掛 {flight}",
             "pinHint": "已釘選 {aname}，{query} 不在其中",
             "showAllAirlines": "顯示全部航空公司",
             "departuresPending": "出發資料載入中…",
@@ -408,6 +418,12 @@ const translations = {
             "countBoth": "{a} arrival(s), {d} departure(s)",
             "noMatch": "No {query} today ({date}). Search covers today's flights only.",
             "noMatchWithTomorrow": "No match today or tomorrow.",
+            "noMatchHint": " Try another form, e.g. digits only.",
+            "flownArrived": "Flights starting with {query} have already arrived today.",
+            "flownDeparted": "Flights starting with {query} have already departed today.",
+            "flownBoth": "Flights starting with {query} have already arrived or departed today.",
+            "flownCancelled": "Flights starting with {query} are cancelled today.",
+            "codeshare": "Codeshare {flight}",
             "pinHint": "{aname} is pinned, {query} is another airline",
             "showAllAirlines": "Show all airlines",
             "departuresPending": "Loading departures…",
@@ -535,6 +551,12 @@ const translations = {
             "countBoth": "到着 {a} 便・出発 {d} 便",
             "noMatch": "{query} は本日（{date}）の便にありません。検索できるのは当日の便だけです。",
             "noMatchWithTomorrow": "本日・明日ともに該当なし。",
+            "noMatchHint": "数字のみなど、別の書き方もお試しください。",
+            "flownArrived": "{query} から始まる便は、本日すでに到着しています。",
+            "flownDeparted": "{query} から始まる便は、本日すでに出発しています。",
+            "flownBoth": "{query} から始まる便は、本日すでに到着・出発しています。",
+            "flownCancelled": "{query} から始まる便は、本日欠航しています。",
+            "codeshare": "コードシェア {flight}",
             "pinHint": "{aname} を固定中。{query} は別の航空会社です",
             "showAllAirlines": "全航空会社を表示",
             "departuresPending": "出発便を読み込み中…",
@@ -2439,42 +2461,131 @@ function filterFlightByNumber(flightNumber, ACode) {
 // ---------------------------------------------------------------------------
 
 // The matching helpers live in src/utils/flightUtils.js (mirrored here per
-// the dual-copy rule): normalizeFlightQuery + matchFlights.
-// Owner decision (issue #130): digits-only quick dial. NFKC folds full-width
-// IME forms, then everything that is not a digit is stripped — letters are
-// ignored entirely ("BR178" searches "178"), the airline pin does the
-// carrier scoping.
+// the dual-copy rule; src/test/main-inline-sync.test.js fails on drift):
+// normalizeFlightQuery, flightDigits, codeshareNumbers, rankFlightMatch,
+// matchFlights, codeshareMatchLabel, searchFlights, pickSearchHits.
 function normalizeFlightQuery(query) {
     return String(query ?? '')
         .normalize('NFKC')
         .replace(/[^0-9]/g, '');
 }
 
-function matchFlights(flights, query, todayStr) {
-    const q = normalizeFlightQuery(query);
-    if (!q) return [];
-    const queryDigits = q.replace(/^0+/, '');
-    if (!queryDigits) return []; // all zeros — nothing usable
+function flightDigits(value) {
+    const m = String(value ?? '').match(/\d+/);
+    return (m ? m[0] : '').replace(/^0+/, '');
+}
 
-    const digitsOf = (flight) => {
-        const m = String(flight.FlightNo ?? '').match(/\d+/);
-        return (m ? m[0] : '').replace(/^0+/, '');
-    };
+// Issue #189 — codeshare numbers from the API's `sharing` field. Live shape
+// is an array of objects (see flightUtils.js for the sample); only
+// well-formed designators are used.
+function codeshareNumbers(flight) {
+    const raw = flight?.sharing;
+    if (!Array.isArray(raw)) return [];
+    const numbers = [];
+    for (const entry of raw) {
+        // FlightNo is the digits (an airline code may itself end in a digit
+        // — B7178 is B7 + 178 — so they cannot be re-derived from the
+        // designator); flightCode is the display form.
+        const digits = flightDigits(entry?.FlightNo);
+        const designator = String(entry?.flightCode || `${entry?.ACode ?? ''}${entry?.FlightNo ?? ''}`)
+            .trim()
+            .toUpperCase()
+            .replace(/\s+/g, '');
+        if (digits.length <= 4 && /^[A-Z0-9]{2,3}\d{1,4}[A-Z]?$/.test(designator) && designator.includes(digits)) {
+            numbers.push({ designator, digits });
+        }
+    }
+    return numbers;
+}
+
+// Issue #189 — 0 = exact number, 1 = prefix, 2 = contains (opt-in), null = no
+// match, across the row's own number and its codeshare numbers.
+function rankFlightMatch(flight, queryDigits, contains) {
+    const tierOf = (digits) => (digits === queryDigits ? 0
+        : digits.startsWith(queryDigits) ? 1
+            : (contains && digits.includes(queryDigits) ? 2 : null));
+    const own = tierOf(flightDigits(flight.FlightNo));
+    let shared = null;
+    for (const { digits } of codeshareNumbers(flight)) {
+        const tier = tierOf(digits);
+        if (tier !== null && (shared === null || tier < shared)) shared = tier;
+    }
+    if (own === null) return shared;
+    if (shared === null) return own;
+    return Math.min(own, shared);
+}
+
+function matchFlights(flights, query, todayStr, contains = false) {
+    const queryDigits = flightDigits(normalizeFlightQuery(query));
+    if (!queryDigits) return []; // empty or all zeros — nothing usable
+
+    const rankOf = (flight) => rankFlightMatch(flight, queryDigits, contains);
 
     return flights
         .filter(flight => flight.ODate === todayStr)
-        .filter(flight => digitsOf(flight).startsWith(queryDigits))
+        .filter(flight => rankOf(flight) !== null)
         .sort((a, b) => {
-            // Exact hits (the whole flight number equals the query) float
-            // above mere prefix matches.
-            const score = (flight) => (digitsOf(flight) === queryDigits ? 0 : 1);
-            const diff = score(a) - score(b);
+            // Exact hits (a number equals the query) float above prefix
+            // matches, which float above mere "contains" matches.
+            const diff = rankOf(a) - rankOf(b);
             if (diff !== 0) return diff;
             if (a.ACode !== b.ACode) return a.ACode < b.ACode ? -1 : 1;
-            return (parseInt(digitsOf(a), 10) || 0) - (parseInt(digitsOf(b), 10) || 0);
+            return (parseInt(flightDigits(a.FlightNo), 10) || 0) - (parseInt(flightDigits(b.FlightNo), 10) || 0);
         });
 }
 
+function codeshareMatchLabel(flight, query) {
+    const queryDigits = flightDigits(normalizeFlightQuery(query));
+    if (!queryDigits) return null;
+    // The same tiers as rankFlightMatch, contains allowed: the row is on
+    // screen through one of these numbers, whichever ranked it.
+    const tierOf = (digits) => (digits === queryDigits ? 0
+        : digits.startsWith(queryDigits) ? 1
+            : (digits.includes(queryDigits) ? 2 : null));
+    let best = null;
+    for (const { designator, digits } of codeshareNumbers(flight)) {
+        const tier = tierOf(digits);
+        if (tier !== null && (best === null || tier < best.tier)) best = { tier, designator };
+    }
+    // The own number explains the hit as well or better: nothing to add.
+    const own = tierOf(flightDigits(flight.FlightNo));
+    if (own !== null && (best === null || own <= best.tier)) return null;
+    return best?.designator ?? null;
+}
+
+function searchFlights(flights, query, todayStr, { now = new Date(), cutoff = true } = {}) {
+    const keep = (rows) => (cutoff ? filterFutureFlights(rows, now) : rows);
+    const direct = matchFlights(flights, query, todayStr);
+    const visible = keep(direct);
+    return {
+        // Exact/prefix matches still ahead (all of them when `cutoff` is off).
+        hits: visible,
+        // Numbers that merely CONTAIN the query — computed only when this
+        // store has no direct match left, the one state in which
+        // pickSearchHits can ever use them — and never for a single digit
+        // (review F3): with no "7xx" left, "7" would list 20 arbitrary rows
+        // whose number merely happens to contain a 7. A one-digit query then
+        // gets the flown rows or the plain empty state.
+        contains: visible.length || flightDigits(normalizeFlightQuery(query)).length < 2
+            ? []
+            : keep(matchFlights(flights, query, todayStr, true)),
+        // What the cutoff removed — reported only when no direct match
+        // survived, because only then is it the whole reason today's answer
+        // is not the usual one.
+        flown: cutoff && !visible.length ? direct : [],
+    };
+}
+
+// Issue #189 — the rows to show for one query across the loaded stores: the
+// exact/prefix matches, or — only when NO store has one left — the numbers
+// that merely contain the query. One mode per query: a prefix hit anywhere
+// keeps the whole result narrow, so widened rows can neither crowd out nor
+// outrank the usual ones. Each store keeps its own block (today, then
+// tomorrow) and its own order.
+function pickSearchHits(searches) {
+    const widened = searches.every(search => search.hits.length === 0);
+    return searches.flatMap(search => (widened ? search.contains : search.hits));
+}
 // Issue #160 — search cutoff (mirrored in src/utils/flightUtils.js per
 // the dual-copy rule). Effective time = RDate/RTime pair when both exist,
 // else ODate/OTime, parsed as UTC+8. The cutoff lower bound is the board
@@ -2636,6 +2747,19 @@ function setStatusLine(text) {
     status.hidden = text === '';
 }
 
+// Issue #189 — the empty-state sentence for today's exact/prefix matches the
+// cutoff removed. Cancelled rows are not "already arrived/departed": when
+// every removed row was cancelled, the number was simply cancelled today.
+function describeFlownFlights(flown, query, t) {
+    if (!flown.length) return '';
+    const lived = flown.filter(flight => !isCancelledFlight(flight));
+    if (!lived.length) return t.flownCancelled.replace('{query}', query);
+    const hasDeparture = lived.some(flight => flight.AState === 'D');
+    const hasArrival = lived.some(flight => flight.AState === 'A');
+    const key = hasArrival && hasDeparture ? 'flownBoth' : hasDeparture ? 'flownDeparted' : 'flownArrived';
+    return t[key].replace('{query}', query);
+}
+
 // Board takeover: results render into #search-results while the query is
 // non-empty; the board element and the two filter rows are hidden but keep
 // receiving their normal writes from all seven existing writers. Closing
@@ -2687,19 +2811,42 @@ function renderSearchResults() {
     const scopedStore = scopeGroup ? store.filter(f => scopeGroup.includes(f.ACode)) : store;
     const scopedTomorrow = scopeGroup ? tomorrowStore.filter(f => scopeGroup.includes(f.ACode)) : tomorrowStore;
     // Issue #160 — today's matches pass the "now" cutoff; tomorrow's are
-    // untouched (by definition in the future).
-    const todayMatches = filterFutureFlights(matchFlights(scopedStore, query, today));
-    const tomorrowMatches = tomorrowLoaded ? matchFlights(scopedTomorrow, query, tomorrowStr) : [];
-    const matches = [...todayMatches, ...tomorrowMatches];
+    // untouched (by definition in the future). Issue #189 — searchFlights
+    // widens an otherwise-empty match to numbers that CONTAIN the query and
+    // reports what the cutoff removed.
+    const todaySearch = searchFlights(scopedStore, query, today);
+    // Review F2 — what already went today is a fact about the day, not about
+    // the pin: when the pin leaves no direct match, the whole store's answer
+    // decides the "already went" note (its flown rows are a superset; empty
+    // when another airline still has a match ahead, in which case the pinned
+    // airline's own rows stand). Scope and the pin hint are decided further
+    // below, exactly as before.
+    const todayUnscopedSearch = scopeGroup && !todaySearch.hits.length ? searchFlights(store, query, today) : null;
+    const tomorrowSearch = tomorrowLoaded
+        ? searchFlights(scopedTomorrow, query, tomorrowStr, { cutoff: false })
+        : NO_SEARCH_RESULT;
+    // Issue #189 — one mode per query: the exact/prefix matches, or, only
+    // when no store has one left, the numbers that merely contain the query.
+    const matches = pickSearchHits([todaySearch, tomorrowSearch]);
     const arrMatches = matches.filter(f => f.AState === 'A');
     const depMatches = matches.filter(f => f.AState === 'D');
     const capArr = arrMatches.slice(0, SEARCH_RESULT_CAP);
     const capDep = depMatches.slice(0, SEARCH_RESULT_CAP);
 
+    // Issue #189 — when the cutoff removed every one of today's exact/prefix
+    // matches, say so: a familiar number that shows nothing is almost always
+    // a flight that already went. searchFlights reports those rows only when
+    // no direct match survived. Cancelled rows are not "already
+    // arrived/departed" and get their own line.
+    const flownNote = describeFlownFlights(todayUnscopedSearch?.flown.length ? todayUnscopedSearch.flown : todaySearch.flown, normalized, t.search);
+    // Set once the note has been spent on the empty-state line, so the
+    // "lead the results" pass below does not print it twice.
+    let emptyStateShown = false;
+
     const isSmall = isSmallScreen();
     let html = '';
-    if (capArr.length) html += buildSearchTable(capArr, 'A', isSmall, tomorrowStr);
-    if (capDep.length) html += buildSearchTable(capDep, 'D', isSmall, tomorrowStr);
+    if (capArr.length) html += buildSearchTable(capArr, 'A', isSmall, tomorrowStr, normalized);
+    if (capDep.length) html += buildSearchTable(capDep, 'D', isSmall, tomorrowStr, normalized);
 
     // Issue #130 review F3 — distinguish "stores not fetched yet" from a
     // successful-but-empty day: length checks would show an eternal loading
@@ -2728,10 +2875,12 @@ function renderSearchResults() {
     // not flying today" by re-running the match without the pin.
     if (matches.length === 0 && !storesPending) {
         if (scopeGroup) {
-            const unscoped = [
-                ...filterFutureFlights(matchFlights(store, query, today)),
-                ...(tomorrowLoaded ? matchFlights(tomorrowStore, query, tomorrowStr) : [])
-            ];
+            const unscoped = pickSearchHits([
+                // Reached only with no direct match anywhere, so the unscoped
+                // today search above exists whenever the pin is on.
+                todayUnscopedSearch ?? searchFlights(store, query, today),
+                tomorrowLoaded ? searchFlights(tomorrowStore, query, tomorrowStr, { cutoff: false }) : NO_SEARCH_RESULT,
+            ]);
             if (unscoped.length > 0) {
                 const pinnedName = currentACode;
                 html += `<div class="search-empty">`
@@ -2752,12 +2901,23 @@ function renderSearchResults() {
             // Issue #142 — the "today or tomorrow" wording is only honest
             // once the tomorrow store is actually loaded; pending/failed
             // keeps the today-only wording (a day we haven't seen can't be
-            // claimed "no flight").
-            const emptyTemplate = tomorrowLoaded ? t.search.noMatchWithTomorrow : t.search.noMatch;
-            html += `<div class="search-empty">${escapeHtml(emptyTemplate
-                .replace('{query}', normalized)
-                .replace('{date}', today))}</div>`;
+            // claimed "no flight".
+            // Issue #189 — a number that did NOT operate today keeps that copy
+            // plus a nudge to try another form; one that did is explained by
+            // the flown note instead.
+            const emptyText = flownNote || [
+                tomorrowLoaded ? t.search.noMatchWithTomorrow : t.search.noMatch,
+                t.search.noMatchHint,
+            // The hint carries its own leading space where the language needs one.
+            ].map(text => text.replace('{query}', normalized).replace('{date}', today)).join('');
+            html += `<div class="search-empty">${escapeHtml(emptyText)}</div>`;
+            emptyStateShown = true;
         }
+    }
+    // Otherwise the flown note leads whatever IS on screen: tomorrow's row,
+    // other numbers containing the query, or the pin hint.
+    if (html && flownNote && !emptyStateShown) {
+        html = `<div class="search-note">${escapeHtml(flownNote)}</div>` + html;
     }
 
     container.innerHTML = html;
@@ -2795,7 +2955,10 @@ function renderSearchResults() {
 // header TEXT but none of its controls — every th here is plain text:
 //   A: flight, origin, Gate, Carousel, Arrival
 //   D: flight, destination, terminal, Gate, ReturnGate
-function buildSearchTable(rows, direction, isSmall, tomorrowStr = null) {
+// A row found through a codeshare number rather than its own (issue #189)
+// carries a small "codeshare XX123" note under its flight number; `query`
+// is the normalized (digits-only) search text.
+function buildSearchTable(rows, direction, isSmall, tomorrowStr = null, query = '') {
     const t = translations[currentLanguage];
     const headers = t.tableHeaders;
     const flightNumberHeader = isSmall ? headers["FlightNumberShort"] : headers["FlightNumber"];
@@ -2863,10 +3026,16 @@ function buildSearchTable(rows, direction, isSmall, tomorrowStr = null) {
             : '';
         const chip = (cancelled ? `<span class="status-chip">${escapeHtml(t.search.cancelled)}</span>` : '')
             + (isTomorrowRow ? `<span class="status-chip">${escapeHtml(t.search.tomorrowChip)}</span>` : '');
+        // Issue #189 — say which codeshare number matched, so "why is this
+        // flight listed" answers itself (null when its own number matched).
+        const codeshare = codeshareMatchLabel(flight, query);
+        const codeshareNote = codeshare
+            ? `<span class="codeshare-note">${escapeHtml(t.search.codeshare.replace('{flight}', codeshare))}</span>`
+            : '';
 
         table += `
             <tr class="${cancelled ? 'row-cancelled' : ''}">
-                <td>${logoImg}${escapeHtml(displayFlightNo)}${chip}</td>
+                <td>${logoImg}${escapeHtml(displayFlightNo)}${chip}${codeshareNote}</td>
                 <td ${isSmall ? 'class="text-center"' : ''}>${escapeHtml(cityDisplay)}</td>
                 ${direction === 'A' ? '' : `<td class="text-center">${escapeHtml(terminalDisplay)}</td>`}
                 <td class="text-center">${gateCell}</td>
