@@ -49,7 +49,7 @@ export function formatHHMM(time) {
 }
 
 // Sort key for the time column: date+time parsed as UTC+8 (the rule
-// filterFutureFlights and boardTomorrowRows already apply — the API dates
+// alreadyFlown and boardTomorrowRows already apply — the API dates
 // as `YYYY/MM/DD`, so slashes become dashes before Date() sees them). A
 // single-digit hour is padded before Date() sees it ("T9:05:00" is not a
 // valid ISO time and would key as NaN) — the hour only, so the key stays

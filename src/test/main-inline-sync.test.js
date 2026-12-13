@@ -25,6 +25,8 @@ const MIRRORED = [
     'pickSearchHits',
     'windowStartForMode',
     'filterFutureFlights',
+    'isCancelledFlight',
+    'alreadyFlown',
 ]
 
 const FILES = { utils: 'src/utils/flightUtils.js', app: 'main.js' }

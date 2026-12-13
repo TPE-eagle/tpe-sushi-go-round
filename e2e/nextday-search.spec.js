@@ -32,9 +32,10 @@ function rowsFor(dateStr, state) {
     return state === 'A'
       ? [
           { ACode: 'BR', FlightNo: '100', Gate: 'C1', OTime: '17:40:00', CityCode: 'NRT', CityEname: 'Tokyo', CityName: '東京', BNO: 3, Memo: '' },
-          // Landed 10 minutes before the now-cutoff test's frozen 22:50 clock
-          // — inside the arrivals 40-minute grace zone (issue #160 case d).
-          { ACode: 'BR', FlightNo: '101', Gate: 'C2', OTime: '22:40:00', CityCode: 'NRT', CityEname: 'Tokyo', CityName: '東京', BNO: 4, Memo: '' }
+          // Landed 10 minutes before the issue #195 spec's frozen 22:50 clock:
+          // a just-landed arrival is a row with the 已抵達 chip (the #160
+          // 40-minute grace zone no longer exists — nothing is cut any more).
+          { ACode: 'BR', FlightNo: '101', Gate: 'C2', OTime: '22:40:00', CityCode: 'NRT', CityEname: 'Tokyo', CityName: '東京', BNO: 4, Memo: '', StopCode: '02' }
         ]
       : [
           { ACode: 'BR', FlightNo: '178', Gate: 'C3', OTime: '23:30:00', CityCode: 'NRT', CityEname: 'Tokyo', CityName: '東京', BNO: 1, Memo: '' },
@@ -122,22 +123,25 @@ test.describe('Next-day quick-dial search (issue #142)', () => {
     await expect(depRows.nth(1)).toContainText('明日')
   })
 
-  // Issue #160 — the search "now" cutoff: at 22:50 today's BR179 (06:10)
-  // already operated this morning and must never surface, while its tomorrow
-  // occurrence survives with the chip. Today's still-ahead BR178 (23:30)
-  // keeps rendering and coexists with tomorrow's same-number row.
-  test('now-cutoff: a today row whose time already passed never surfaces (issue #160)', async ({ page }) => {
+  // Issue #195 (replaces the #160 cutoff) — a today row whose time already
+  // passed STAYS a result: today's BR179 (06:10) shows with the 已出發 chip
+  // ahead of its tomorrow occurrence, today's still-ahead BR178 (23:30) has
+  // no chip and coexists with tomorrow's same-number row, and a just-landed
+  // arrival (BR101, 10 minutes ago) is a row with the 已抵達 chip.
+  test('a today row whose time already passed stays a result, marked; a still-ahead row stays unmarked (issue #195)', async ({ page }) => {
     await setupODateAwareMockRoute(page, rowsFor)
     await page.clock.setFixedTime(fixedAtUtc8(22, 50))
     await page.goto('/')
     await page.waitForSelector('#output table tbody tr', { timeout: 15000 })
 
-    // (a) today-past excluded; only tomorrow's BR179 remains, with the chip.
+    // (a) today's BR179 leads tomorrow's (today-first interleave), marked.
     await openAndSearch(page, '179')
     const depRows179 = page.locator('#search-results table').last().locator('tbody tr')
-    await expect(depRows179).toHaveCount(1)
+    await expect(depRows179).toHaveCount(2)
     await expect(depRows179.nth(0)).toContainText('BR179')
-    await expect(depRows179.nth(0)).toContainText('明日')
+    await expect(depRows179.nth(0).locator('.status-chip')).toHaveText(['已出發'])
+    await expect(depRows179.nth(1)).toContainText('BR179')
+    await expect(depRows179.nth(1).locator('.status-chip')).toHaveText(['明日'])
 
     // (b)+(c) today-future stays (no chip) and the same number's tomorrow
     // row coexists with its chip.
@@ -145,20 +149,19 @@ test.describe('Next-day quick-dial search (issue #142)', () => {
     const depRows178 = page.locator('#search-results table').last().locator('tbody tr')
     await expect(depRows178).toHaveCount(2)
     await expect(depRows178.nth(0)).toContainText('BR178')
-    await expect(depRows178.nth(0)).not.toContainText('明日')
+    await expect(depRows178.nth(0).locator('.status-chip')).toHaveCount(0)
     await expect(depRows178.nth(1)).toContainText('BR178')
-    await expect(depRows178.nth(1)).toContainText('明日')
+    await expect(depRows178.nth(1).locator('.status-chip')).toHaveText(['明日'])
 
-    // (d) grace zone (owner spec update 14:50Z): BR101 landed 10 minutes
-    // before the frozen clock. The arrivals windowStart is ~22:10 (now
-    // rounded to 10 min, minus the 40-minute arrival grace), so a
-    // just-landed flight stays findable for pickup lookups — only the
-    // arrivals table renders and the row carries no tomorrow chip.
+    // (d) BR101 landed 10 minutes before the frozen clock: the arrivals
+    // table renders it with the 已抵達 chip — the carousel lookup is exactly
+    // what the crew needs now — and no tomorrow chip.
     await page.fill('#search-input', '101')
     const arrRows101 = page.locator('#search-results table').first().locator('tbody tr')
     await expect(arrRows101).toHaveCount(1)
     await expect(arrRows101.nth(0)).toContainText('BR101')
-    await expect(arrRows101.nth(0)).not.toContainText('明日')
+    await expect(arrRows101.nth(0).locator('.status-chip')).toHaveText(['已抵達'])
+    await expect(arrRows101.nth(0).locator('td').nth(3)).toHaveText('02')
   })
 
   test('cancelled tomorrow row keeps both chips (state and day are orthogonal)', async ({ page }) => {

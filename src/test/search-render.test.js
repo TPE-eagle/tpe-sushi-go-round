@@ -4,16 +4,17 @@
 // main.js in jsdom. The pure matching rules are unit-tested from
 // src/utils/flightUtils.js (search.test.js); this file boots the app with the
 // airport API stubbed and types into #search-input, so the parts that only
-// exist in main.js are covered where they can actually run locally: where the
-// "already arrived / departed" note lands, what leads the tables, the
-// codeshare note on a row, the "no such number" copy, and how all of that
-// interacts with the airline pin. (Playwright repeats the same scenarios in a
-// real browser — e2e/flight-search-loose.spec.js — but only in CI.)
+// exist in main.js are covered where they can actually run locally: how an
+// arrived / departed row is marked (issue #195 — the "already went" notes of
+// #189 are gone, the rows are back), what leads the tables, the codeshare note
+// on a row, the "no such number" copy, and how all of that interacts with the
+// airline pin. (Playwright repeats the same scenarios in a real browser —
+// e2e/flight-search-loose.spec.js — but only in CI.)
 
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest'
 
-// Frozen at 22:00 UTC+8: the issue #160 cutoff is 22:00 for departures and
-// 21:20 for arrivals, and it is past 16:00, so opening the search also pulls
+// Frozen at 22:00 UTC+8: every fixture row before that time has already
+// arrived / departed, and it is past 16:00, so opening the search also pulls
 // tomorrow's store (issue #142).
 const NOW = '2026-09-05T22:00:00+08:00'
 const TODAY = '2026/09/05'
@@ -35,9 +36,11 @@ const FIXTURE = [
     // today — arrivals
     row({ FlightNo: '100', OTime: '23:30:00' }),                 // still ahead: keeps the board non-empty
     row({ FlightNo: '227', OTime: '09:00:00' }),                 // arrived
-    row({ FlightNo: '238', OTime: '08:00:00' }),                 // both 23x arrivals already went
+    row({ FlightNo: '238', OTime: '08:00:00' }),                 // the other 23x arrival that already went
     row({ FlightNo: '231', OTime: '10:00:00' }),
-    row({ FlightNo: '777', OTime: '09:30:00', Memo: '取消' }),    // cancelled, past the cutoff
+    row({ FlightNo: '230', OTime: '23:45:00' }),                 // the one 23x still ahead today
+    row({ FlightNo: '191', OTime: '15:30:00', Gate: 'C8', StopCode: '04' }), // BR190's return leg (gap 510 min, inside NRT's [430, 630])
+    row({ FlightNo: '777', OTime: '09:30:00', Memo: '取消' }),    // cancelled, past the window start
     // today — departures
     row({ FlightNo: '190', AState: 'D', OTime: '07:00:00' }),    // departed
     row({
@@ -58,7 +61,7 @@ const FIXTURE = [
     row({ FlightNo: '190', AState: 'D', ODate: TOMORROW, OTime: '07:30:00' }),
 ]
 
-describe('quick-dial search render path (issue #189)', () => {
+describe('quick-dial search render path (issue #189, rows kept per #195)', () => {
     const fetchMock = vi.fn(async (url, init) => {
         const body = JSON.parse(init.body)
         const rows = FIXTURE.filter(f => f.ODate === body.ODate && f.AState === body.AState)
@@ -69,6 +72,7 @@ describe('quick-dial search render path (issue #189)', () => {
     // The pin hint is a .search-empty too (issue #130); the no-match line is the one without the reveal button.
     const empty = () => [...results().querySelectorAll('.search-empty')].find(el => !el.querySelector('#search-show-all'))?.textContent ?? null
     const rowsText = () => [...results().querySelectorAll('table tbody tr')].map(tr => tr.textContent.replace(/\s+/g, ' ').trim())
+    const chips = () => [...results().querySelectorAll('table tbody tr .status-chip')].map(chip => chip.textContent)
     const type = query => {
         const input = document.getElementById('search-input')
         input.value = query
@@ -96,47 +100,57 @@ describe('quick-dial search render path (issue #189)', () => {
         vi.unstubAllGlobals()
     })
 
-    it('an arrived number says so and lists tomorrow\u2019s flight directly', () => {
+    it('an arrived number is a normal row — carousel shown, "Arrived" chip — ahead of tomorrow\u2019s flight, no note', () => {
         type('227')
-        expect(note()).toBe('Flights starting with 227 have already arrived today.')
+        expect(note()).toBeNull()
         expect(empty()).toBeNull()
-        expect(rowsText()).toHaveLength(1)
-        expect(rowsText()[0]).toMatch(/^BR227Tomorrow/)
-        // The note leads the results, not trails them.
-        expect(results().firstElementChild.className).toBe('search-note')
-        expect(document.getElementById('search-status').textContent).toBe('1 flight(s) found')
+        expect(rowsText()).toHaveLength(2)
+        expect(rowsText()[0]).toMatch(/^BR227Arrived Tokyo C1 01 09:00/)
+        expect(rowsText()[1]).toMatch(/^BR227Tomorrow/)
+        expect(chips()).toEqual(['Arrived', 'Tomorrow'])
+        // Not a cancelled row: nothing muted.
+        expect(results().querySelector('tr.row-cancelled')).toBeNull()
+        expect(document.getElementById('search-status').textContent).toBe('2 flight(s) found')
     })
 
-    it('a departed number gets the departure wording', () => {
+    it('a departed number is a normal row — "Departed" chip, its return gate still on it', () => {
         type('190')
-        expect(note()).toBe('Flights starting with 190 have already departed today.')
-        expect(rowsText()).toHaveLength(1)
-        expect(rowsText()[0]).toMatch(/^BR190Tomorrow/)
+        expect(note()).toBeNull()
+        expect(rowsText()).toHaveLength(2)
+        expect(rowsText()[0]).toMatch(/^BR190Departed Tokyo T2 C1 ← BR191 C8/)
+        expect(rowsText()[1]).toMatch(/^BR190Tomorrow Tokyo T2 C1$/)
+        expect(chips()).toEqual(['Departed', 'Tomorrow'])
     })
 
     it('letters and separators do not matter: "br 190", "BR-190" and "190" are the same search', () => {
         for (const query of ['190', 'br 190', 'BR-190']) {
             type(query)
-            expect(note(), query).toBe('Flights starting with 190 have already departed today.')
-            expect(rowsText(), query).toHaveLength(1)
-            expect(rowsText()[0], query).toMatch(/^BR190Tomorrow/)
+            expect(note(), query).toBeNull()
+            expect(rowsText(), query).toHaveLength(2)
+            expect(rowsText()[0], query).toMatch(/^BR190Departed/)
         }
     })
 
-    it('with no 23x left today, numbers CONTAINING 23 are listed under the note — which is not printed twice', () => {
+    it('within today\u2019s block, a 23x still ahead comes before the ones that already arrived; the contains rows stay out', () => {
         type('23')
-        expect(note()).toBe('Flights starting with 23 have already arrived today.')
-        expect(results().querySelectorAll('.search-note, .search-empty')).toHaveLength(1)
-        expect(rowsText().map(text => text.slice(0, 6))).toEqual(['CI123 ', 'JX523 '])
+        expect(note()).toBeNull()
+        expect(results().querySelectorAll('.search-note, .search-empty')).toHaveLength(0)
+        expect(rowsText().map(text => text.match(/^BR\d+(?:Arrived|Tomorrow)?/)[0])).toEqual([
+            'BR230', 'BR231Arrived', 'BR238Arrived',
+        ])
+        expect(results().textContent).not.toContain('CI123')
+        expect(results().textContent).not.toContain('JX523')
     })
 
-    it('one mode per query: a prefix hit in tomorrow’s store keeps today’s contains rows out', () => {
-        // "19": today's BR190 departed and tomorrow's BR190 is a direct match,
-        // so CI119 (which merely contains 19) stays out.
+    it('one mode per query: a prefix hit anywhere keeps the contains rows out', () => {
+        // "19": today's BR190 departed and BR191 arrived, tomorrow's BR190 is
+        // a direct match — so CI119 (which merely contains 19) stays out.
         type('19')
-        expect(note()).toBe('Flights starting with 19 have already departed today.')
-        expect(rowsText()).toHaveLength(1)
-        expect(rowsText()[0]).toMatch(/^BR190Tomorrow/)
+        expect(note()).toBeNull()
+        expect(rowsText()).toHaveLength(3)
+        expect(rowsText()[0]).toMatch(/^BR191Arrived/)
+        expect(rowsText()[1]).toMatch(/^BR190Departed/)
+        expect(rowsText()[2]).toMatch(/^BR190Tomorrow/)
         expect(results().textContent).not.toContain('CI119')
     })
 
@@ -147,10 +161,11 @@ describe('quick-dial search render path (issue #189)', () => {
         expect(rowsText()[0]).toMatch(/^CI119 /)
     })
 
-    it('a cancelled number past the cutoff is "cancelled", not "already arrived"', () => {
+    it('a cancelled number past the window start is "cancelled", not a row and not "already arrived"', () => {
         type('777')
         expect(empty()).toBe('Flights starting with 777 are cancelled today.')
         expect(note()).toBeNull()
+        expect(results().querySelectorAll('table')).toHaveLength(0)
     })
 
     it('a number that did not operate today keeps the no-match copy plus the "try another form" nudge', () => {
@@ -185,42 +200,52 @@ describe('quick-dial search render path (issue #189)', () => {
         expect(document.getElementById('search-input').value).toBe('999')
     })
 
-    it('with an airline pin: the note stays, other airlines\u2019 hits become the pin hint, no table leaks', () => {
+    it('with an airline pin: the pinned airline\u2019s arrived rows show, another airline\u2019s direct match is the pin hint', () => {
         document.querySelector('a[data-airline="BR"]').click()
         try {
             type('23')
-            // BR's two 23x arrivals already went; CI123 / JX523 exist but are
-            // another airline — the pin hint offers the reveal.
-            expect(note()).toBe('Flights starting with 23 have already arrived today.')
+            // BR's own 23x rows are on screen (arrived or not); CI123 / JX523
+            // are another airline AND mere contains rows — out either way.
+            expect(note()).toBeNull()
+            expect(document.getElementById('search-show-all')).toBeNull()
+            expect(results().textContent).not.toContain('CI123')
+            expect(results().textContent).not.toContain('JX523')
+            expect(rowsText().map(text => text.match(/^BR\d+(?:Arrived)?/)[0])).toEqual(['BR230', 'BR231Arrived', 'BR238Arrived'])
+
+            // "123": BR has no direct match, CI has — the pin hint offers the reveal.
+            type('123')
             expect(document.getElementById('search-show-all')).not.toBeNull()
             expect(results().querySelectorAll('table')).toHaveLength(0)
             expect(empty()).toBeNull()
 
-            // Lifting the pin shows the contains rows again.
+            // Lifting the pin shows CI's row.
             document.getElementById('search-show-all').click()
             expect(document.getElementById('search-show-all')).toBeNull()
-            expect(rowsText().map(text => text.slice(0, 6))).toEqual(['CI123 ', 'JX523 '])
+            expect(rowsText()).toHaveLength(1)
+            expect(rowsText()[0]).toMatch(/^CI123 /)
         } finally {
-            document.querySelector('a[data-airline="BR"]')?.click()
+            document.querySelector('a[data-airline=""]')?.click()
         }
     })
 
-    it('review F2 — under an airline pin, another airline’s number that already went still gets the note', () => {
+    it('review F2 — under an airline pin, another airline\u2019s number that already went is found behind the pin hint', () => {
         document.querySelector('a[data-airline="BR"]').click()
         try {
             type('178') // CI178 arrived this morning; BR has no 178 at all
-            // Before: "No 178 today … Try another form" — for a flight that
-            // plainly existed. The note is the empty state, and since no
-            // airline has a 178 ahead there is no pin hint either.
-            expect(empty()).toBe('Flights starting with 178 have already arrived today.')
-            expect(note()).toBeNull()
-            expect(document.getElementById('search-show-all')).toBeNull()
+            // Behind the pin it is "another airline", never "no such flight"...
+            expect(document.getElementById('search-show-all')).not.toBeNull()
             expect(results().querySelectorAll('table')).toHaveLength(0)
+            expect(empty()).toBeNull()
+            // ...and revealed as the arrived row it is.
+            document.getElementById('search-show-all').click()
+            expect(rowsText()).toHaveLength(1)
+            expect(rowsText()[0]).toMatch(/^CI178Arrived/)
         } finally {
-            document.querySelector('a[data-airline="BR"]')?.click()
+            document.querySelector('a[data-airline=""]')?.click()
         }
         // Without the pin, the same data reads the same.
         type('178')
-        expect(empty()).toBe('Flights starting with 178 have already arrived today.')
+        expect(rowsText()).toHaveLength(1)
+        expect(rowsText()[0]).toMatch(/^CI178Arrived/)
     })
 })

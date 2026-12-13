@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
-    normalizeFlightQuery, matchFlights, filterFutureFlights,
+    normalizeFlightQuery, matchFlights, alreadyFlown, isCancelledFlight, filterFutureFlights,
     flightDigits, codeshareNumbers, codeshareMatchLabel, searchFlights, pickSearchHits,
 } from '../utils/flightUtils.js'
 
@@ -100,70 +100,92 @@ describe('matchFlights', () => {
     })
 })
 
-// Issue #160 — search cutoff. Fixture times live on TODAY
-// (2026/09/05); `now` is frozen at 22:00 UTC+8. The lower bound is the
-// board window's START per mode (owner update 14:50Z): departures cut at
-// 22:00 (roundDown10(now)), arrivals at 21:20 (roundDown10(now) − 40 min
-// grace), no upper bound.
-describe('filterFutureFlights (search cutoff at windowStart)', () => {
+// Issue #195 — "already arrived / departed" replaced the issue #160 search
+// cutoff: the same effective-time rule now ORDERS and MARKS rows instead of
+// removing them. Fixture times live on TODAY (2026/09/05); `now` is frozen at
+// 22:00 UTC+8. Effective time = RDate/RTime when both exist, else
+// ODate/OTime; anything missing or unparseable abstains (not flown).
+describe('alreadyFlown (search: arrived / departed = effective time before now)', () => {
     const now = new Date('2026-09-05T22:00:00+08:00')
     const mk = (over = {}) => ({ ACode: 'BR', FlightNo: '900', AState: 'D', ODate: TODAY, OTime: '08:30:00', Gate: 'C5', Memo: '', ...over })
 
-    it('cuts today flights whose scheduled time already passed, keeps the ones ahead', () => {
-        const kept = filterFutureFlights([mk(), mk({ FlightNo: '901', OTime: '23:30:00' })], now)
-        expect(kept.map(f => f.FlightNo)).toEqual(['901'])
+    it('a scheduled time already passed means flown, in both directions', () => {
+        expect(alreadyFlown(mk(), now)).toBe(true)
+        expect(alreadyFlown(mk({ AState: 'A' }), now)).toBe(true)
+        expect(alreadyFlown(mk({ FlightNo: '901', OTime: '23:30:00' }), now)).toBe(false)
     })
 
-    it('keeps a departure exactly at the windowStart (roundDown10(now))', () => {
-        expect(filterFutureFlights([mk({ OTime: '22:00:00' })], now)).toHaveLength(1)
-        // 21:55 is inside the rounding gap but still before windowStart — cut.
-        expect(filterFutureFlights([mk({ FlightNo: '906', OTime: '21:55:00' })], now)).toEqual([])
-    })
-
-    it('grace zone: an arrival landed minutes ago stays findable (windowStart = roundDown10(now) − 40 min)', () => {
-        // now 22:00 -> arrivals windowStart 21:20. A 21:50 arrival (10 min
-        // ago) is the pickup case the lower bound exists for.
-        const kept = filterFutureFlights([
-            mk({ FlightNo: '903', AState: 'A', OTime: '21:50:00' }),
-            mk({ FlightNo: '904', AState: 'A', OTime: '21:10:00' }),
-            mk({ FlightNo: '905', AState: 'A', OTime: '21:20:00' }),
-        ], now)
-        expect(kept.map(f => f.FlightNo)).toEqual(['903', '905'])
+    it('is strictly before `now`: a flight leaving at exactly now is still ahead', () => {
+        expect(alreadyFlown(mk({ OTime: '22:00:00' }), now)).toBe(false)
+        expect(alreadyFlown(mk({ OTime: '21:59:59' }), now)).toBe(true)
     })
 
     it('prefers the revised RDate/RTime over the scheduled time', () => {
-        // Scheduled 08:30 (past) revised to 23:10 (ahead) -> kept.
-        expect(filterFutureFlights([mk({ RDate: TODAY, RTime: '23:10:00' })], now)).toHaveLength(1)
-        // Scheduled 23:30 (ahead) revised to 09:00 (past) -> cut.
-        expect(filterFutureFlights([mk({ FlightNo: '902', OTime: '23:30:00', RDate: TODAY, RTime: '09:00:00' })], now)).toEqual([])
+        // Scheduled 08:30 (past) revised to 23:10 (ahead) -> not flown.
+        expect(alreadyFlown(mk({ RDate: TODAY, RTime: '23:10:00' }), now)).toBe(false)
+        // Scheduled 23:30 (ahead) revised to 09:00 (past) -> flown.
+        expect(alreadyFlown(mk({ FlightNo: '902', OTime: '23:30:00', RDate: TODAY, RTime: '09:00:00' }), now)).toBe(true)
     })
 
     it('an incomplete R pair falls back to the scheduled time', () => {
         // RDate without RTime is ignored — the 08:30 schedule is still past.
+        expect(alreadyFlown(mk({ RDate: TODAY }), now)).toBe(true)
+    })
+
+    it('a row with a missing or unparseable time abstains (not flown)', () => {
+        expect(alreadyFlown(mk({ OTime: '' }), now)).toBe(false)
+        expect(alreadyFlown(mk({ OTime: 'not-a-time' }), now)).toBe(false)
+        expect(alreadyFlown(mk({ ODate: '' }), now)).toBe(false)
+    })
+
+    it('is purely time-based — a stale row from another day is flown too', () => {
+        expect(alreadyFlown(mk({ ODate: YESTERDAY, OTime: '08:00:00' }), now)).toBe(true)
+    })
+
+    it('defaults `now` to the real clock (the render path calls it without args)', () => {
+        const farFuture = new Date(Date.now() + 365 * 86400 * 1000)
+        const dateStr = new Date(farFuture.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '/')
+        expect(alreadyFlown(mk({ ODate: dateStr, OTime: '23:59:00' }))).toBe(false)
+        expect(alreadyFlown(mk({ ODate: '2020/01/01', OTime: '08:00:00' }))).toBe(true)
+    })
+
+    it('isCancelledFlight — the board\'s cancelled test, now shared with the search answer', () => {
+        expect(isCancelledFlight({ Memo: '取消' })).toBe(true)
+        expect(isCancelledFlight({ Memo: 'Cancelled' })).toBe(true)
+        expect(isCancelledFlight({ Memo: '' })).toBe(false)
+        expect(isCancelledFlight({ Memo: null })).toBe(false)
+        expect(isCancelledFlight(undefined)).toBe(false)
+    })
+})
+
+// Issue #160 — the search cutoff's bound, which issue #195 keeps for ONE
+// purpose: a CANCELLED row stops being a result and becomes the "cancelled
+// today" line once it is past the window START for its mode (arrivals 40 min
+// after roundDown10(now), departures AT it). No upper bound; unparseable
+// times abstain (kept).
+describe('filterFutureFlights (cancelled bound at windowStart — the #160 rule, kept by #195)', () => {
+    const now = new Date('2026-09-05T22:00:00+08:00')
+    const mk = (over = {}) => ({ ACode: 'BR', FlightNo: '900', AState: 'D', ODate: TODAY, OTime: '08:30:00', Gate: 'C5', Memo: '取消', ...over })
+
+    it('departures are cut at roundDown10(now), arrivals 40 minutes earlier', () => {
+        const kept = filterFutureFlights([
+            mk({ FlightNo: '901', OTime: '22:00:00' }), // exactly at the bound — kept
+            mk({ FlightNo: '906', OTime: '21:55:00' }), // inside the rounding gap, before it — cut
+            mk({ FlightNo: '903', AState: 'A', OTime: '21:50:00' }), // arrival 10 min ago — kept (the grace)
+            mk({ FlightNo: '904', AState: 'A', OTime: '21:10:00' }), // before 21:20 — cut
+        ], now)
+        expect(kept.map(f => f.FlightNo)).toEqual(['901', '903'])
+    })
+
+    it('prefers the revised RDate/RTime pair; an incomplete pair falls back to the schedule', () => {
+        expect(filterFutureFlights([mk({ RDate: TODAY, RTime: '23:10:00' })], now)).toHaveLength(1)
+        expect(filterFutureFlights([mk({ OTime: '23:30:00', RDate: TODAY, RTime: '09:00:00' })], now)).toEqual([])
         expect(filterFutureFlights([mk({ RDate: TODAY })], now)).toEqual([])
     })
 
-    it('applies to cancelled rows too — past cancellations are cut, future ones stay', () => {
-        const kept = filterFutureFlights([
-            mk({ FlightNo: '881', Memo: '取消' }),
-            mk({ FlightNo: '882', OTime: '23:00:00', Memo: '取消' }),
-        ], now)
-        expect(kept.map(f => f.FlightNo)).toEqual(['882'])
-    })
-
-    it('a row with a missing or unparseable time abstains (kept)', () => {
+    it('a missing or unparseable time abstains (kept)', () => {
         expect(filterFutureFlights([mk({ OTime: '' })], now)).toHaveLength(1)
         expect(filterFutureFlights([mk({ OTime: 'not-a-time' })], now)).toHaveLength(1)
-    })
-
-    it('is purely time-based — a stale row from another day is cut too', () => {
-        expect(filterFutureFlights([mk({ ODate: YESTERDAY, OTime: '08:00:00' })], now)).toEqual([])
-    })
-
-    it('defaults `now` to the real clock (search path calls it without args)', () => {
-        const farFuture = new Date(Date.now() + 365 * 86400 * 1000)
-        const dateStr = new Date(farFuture.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '/')
-        expect(filterFutureFlights([mk({ ODate: dateStr, OTime: '23:59:00' })])).toHaveLength(1)
     })
 })
 
@@ -326,90 +348,124 @@ describe('issue #189 — contains widening, codeshare numbers, searchFlights', (
         })
     })
 
-    describe('searchFlights — one store, cutoff applied', () => {
-        // Issue #160 cutoff: departures cut at 22:00, arrivals at 21:20.
+    describe('searchFlights — one store\u2019s answer (issue #195: no cutoff)', () => {
         const now = new Date('2026-09-05T22:00:00+08:00')
         const today = (rows, query) => searchFlights(rows, query, TODAY, { now })
-        const all23xFlown = wide.filter(f => f.FlightNo !== '231')
+        const no231 = wide.filter(f => f.FlightNo !== '231')
 
-        it('a visible prefix hit keeps the day narrow: no contains rows, and nothing is "flown"', () => {
+        it('keeps the arrived / departed matches: a prefix hit lists every 23x, still-ahead ones first', () => {
             const result = today(wide, '23')
-            expect(codes(result.hits)).toEqual(['BR231'])
+            // BR231 (23:50) is still ahead; BR238 (08:00) already arrived.
+            expect(codes(result.hits)).toEqual(['BR231', 'BR238'])
             expect(result.contains).toEqual([])
-            // BR238 was cut too, but a direct match is on screen — the
-            // "already went" explanation would only be noise.
-            expect(result.flown).toEqual([])
+            expect(result.cancelledGone).toEqual([])
         })
 
-        it('with no prefix hit left: the contains rows are offered AND the cut rows are reported', () => {
-            const result = today(all23xFlown, '23')
-            expect(result.hits).toEqual([])
-            expect(codes(result.contains)).toEqual(['CI123', 'JX523'])
-            expect(codes(result.flown)).toEqual(['BR238'])
+        it('ordering is a tiebreak INSIDE a relevance tier, never above it', () => {
+            const rows = [
+                { ACode: 'BR', FlightNo: '23', AState: 'A', ODate: TODAY, OTime: '23:50:00' }, // exact, ahead
+                { ACode: 'BR', FlightNo: '238', AState: 'A', ODate: TODAY, OTime: '08:00:00' }, // exact, gone
+                { ACode: 'CI', FlightNo: '238', AState: 'D', ODate: TODAY, OTime: '23:00:00' }, // exact, ahead
+                { ACode: 'JX', FlightNo: '2380', AState: 'D', ODate: TODAY, OTime: '23:00:00' }, // prefix, ahead
+                { ACode: 'AE', FlightNo: '231', AState: 'A', ODate: TODAY, OTime: '07:00:00' }, // prefix, gone
+            ]
+            // Tier 0: CI238 ahead before BR238 gone; tier 1 trails: JX2380.
+            expect(codes(today(rows, '238').hits)).toEqual(['CI238', 'BR238', 'JX2380'])
+            // Tier 0: BR23. Tier 1: the two ahead by airline code, then the two gone.
+            expect(codes(today(rows, '23').hits)).toEqual(['BR23', 'CI238', 'JX2380', 'AE231', 'BR238'])
         })
 
-        it('the contains rows obey the cutoff too', () => {
+        it('a flown exact match is a hit — the row the crew wants the carousel / return gate from', () => {
+            const result = today(wide, '238')
+            expect(codes(result.hits)).toEqual(['BR238'])
+            expect(result.contains).toEqual([])
+            expect(result.cancelledGone).toEqual([])
+        })
+
+        it('contains rows come only when the store has NO direct match — an arrived row is a match', () => {
+            // BR238 already went, but it is still the direct answer: narrow.
+            const result = today(no231, '23')
+            expect(codes(result.hits)).toEqual(['BR238'])
+            expect(result.contains).toEqual([])
+            // No 23x at all in this store: the widened rows are offered.
+            const none = today(wide.filter(f => f.ACode !== 'BR'), '23')
+            expect(none.hits).toEqual([])
+            expect(codes(none.contains)).toEqual(['CI123', 'JX523'])
+        })
+
+        it('contains rows are ordered ahead-first too and skip cancelled-gone rows', () => {
             const result = today([
-                { ACode: 'BR', FlightNo: '238', AState: 'A', ODate: TODAY, OTime: '08:00:00' }, // direct, gone
                 { ACode: 'CI', FlightNo: '123', AState: 'D', ODate: TODAY, OTime: '23:55:00' }, // contains, ahead
                 { ACode: 'JX', FlightNo: '523', AState: 'A', ODate: TODAY, OTime: '10:00:00' }, // contains, gone
+                { ACode: 'AE', FlightNo: '1233', AState: 'D', ODate: TODAY, OTime: '09:00:00', Memo: '取消' }, // cancelled + gone
             ], '23')
-            expect(codes(result.contains)).toEqual(['CI123'])
-        })
-
-        it('a flown exact match is reported, not silently "no match"', () => {
-            const result = today(wide, '238')
             expect(result.hits).toEqual([])
-            expect(result.contains).toEqual([])
-            expect(codes(result.flown)).toEqual(['BR238'])
-        })
-
-        it('widens even when nothing numbered like the query existed at all', () => {
-            // No 23x in this store at all — not even a flown one.
-            const result = today(wide.filter(f => f.ACode !== 'BR'), '23')
-            expect(codes(result.hits)).toEqual([])
             expect(codes(result.contains)).toEqual(['CI123', 'JX523'])
-            expect(result.flown).toEqual([])
         })
 
-        it('genuinely absent on this day: nothing hit, nothing flown', () => {
-            expect(today(wide, '999')).toEqual({ hits: [], contains: [], flown: [] })
+        it('genuinely absent on this day: nothing hit, nothing widened, nothing cancelled', () => {
+            expect(today(wide, '999')).toEqual({ hits: [], contains: [], cancelledGone: [] })
         })
 
-        it('a single digit never widens (review F3): it gets the flown rows or nothing', () => {
-            // No number in this store starts with 3, but all three contain one
-            // (two of them still ahead).
-            const three = today(all23xFlown, '3')
+        it('a single digit never widens (review F3) — and it now lists the arrived rows too', () => {
+            const three = today(no231, '3')
             expect(three.hits).toEqual([])
             expect(three.contains).toEqual([])
-            // A prefix match that already went is still reported for a single
-            // digit — that is the explanation the note needs.
-            const two = today(all23xFlown, '2')
-            expect(codes(two.flown)).toEqual(['BR238'])
+            const two = today(no231, '2')
+            expect(codes(two.hits)).toEqual(['BR238'])
             expect(two.contains).toEqual([])
-            // Two digits widen as before.
-            expect(codes(today(all23xFlown, '23').contains)).toEqual(['CI123', 'JX523'])
         })
 
-        it('cutoff off (tomorrow): every direct match shows, nothing is "flown", contains rows still offered', () => {
+        it('a cancelled row past the #160 window start is held back and reported as cancelledGone — never "no match"', () => {
+            const cancelled = { ACode: 'BR', FlightNo: '881', AState: 'D', ODate: TODAY, OTime: '09:15:00', Memo: '取消' }
+            const result = today([cancelled], '881')
+            expect(result.hits).toEqual([])
+            expect(result.contains).toEqual([])
+            expect(codes(result.cancelledGone)).toEqual(['BR881'])
+        })
+
+        it('a cancelled row still inside the window-start grace stays a hit (panel: cancelled timing unchanged)', () => {
+            // now 22:00 -> arrivals windowStart 21:20, departures 22:00.
+            const grace = { ACode: 'BR', FlightNo: '883', AState: 'A', ODate: TODAY, OTime: '21:50:00', Memo: '取消' }
+            expect(codes(today([grace], '883').hits)).toEqual(['BR883'])
+            expect(today([grace], '883').cancelledGone).toEqual([])
+            // The same cancellation as a departure (bound 22:00) is already past it.
+            const asDeparture = { ...grace, AState: 'D' }
+            expect(codes(today([asDeparture], '883').cancelledGone)).toEqual(['BR883'])
+            // And an arrival before 21:20 too.
+            const early = { ...grace, OTime: '21:10:00' }
+            expect(codes(today([early], '883').cancelledGone)).toEqual(['BR883'])
+        })
+
+        it('a cancelled row still ahead stays a hit (the renderer shows it with the cancelled chip)', () => {
+            const ahead = { ACode: 'BR', FlightNo: '882', AState: 'D', ODate: TODAY, OTime: '23:00:00', Memo: '取消' }
+            const result = today([ahead], '882')
+            expect(codes(result.hits)).toEqual(['BR882'])
+            expect(result.cancelledGone).toEqual([])
+        })
+
+        it('cancelledGone is reported only when nothing else matched — a live row makes it a non-event', () => {
+            const cancelled = { ACode: 'BR', FlightNo: '881', AState: 'D', ODate: TODAY, OTime: '09:15:00', Memo: '取消' }
+            const live = { ACode: 'CI', FlightNo: '881', AState: 'A', ODate: TODAY, OTime: '08:00:00' }
+            const result = today([cancelled, live], '881')
+            expect(codes(result.hits)).toEqual(['CI881'])
+            expect(result.cancelledGone).toEqual([])
+        })
+
+        it('tomorrow\u2019s store: every direct match shows and nothing is ever gone', () => {
             const tomorrow = wide.map(f => ({ ...f, ODate: '2026/09/06' }))
-            const narrow = searchFlights(tomorrow, '23', '2026/09/06', { cutoff: false })
+            const narrow = searchFlights(tomorrow, '23', '2026/09/06', { now })
             expect(codes(narrow.hits)).toEqual(['BR231', 'BR238'])
             expect(narrow.contains).toEqual([])
-            expect(narrow.flown).toEqual([])
-            // No direct match on that day either -> the widened rows are waiting.
+            expect(narrow.cancelledGone).toEqual([])
             const no23x = tomorrow.filter(f => f.ACode !== 'BR')
-            expect(codes(searchFlights(no23x, '23', '2026/09/06', { cutoff: false }).contains)).toEqual(['CI123', 'JX523'])
+            expect(codes(searchFlights(no23x, '23', '2026/09/06', { now }).contains)).toEqual(['CI123', 'JX523'])
         })
 
-        it('a cancelled row past the cutoff is reported as flown too — the renderer picks the wording', () => {
-            const cancelled = { ACode: 'BR', FlightNo: '881', AState: 'D', ODate: TODAY, OTime: '09:15:00', Memo: '取消' }
-            expect(codes(today([cancelled], '881').flown)).toEqual(['BR881'])
-        })
-
-        it('is equivalent to the pre-#189 path whenever a prefix hit is visible', () => {
+        it('is exactly matchFlights whenever no row is flown', () => {
+            const earlyMorning = new Date('2026-09-05T00:00:00+08:00')
             for (const q of ['23', '231', '238', '123', '5', '2', '9']) {
-                expect(today(wide, q).hits).toEqual(filterFutureFlights(matchFlights(wide, q, TODAY), now))
+                expect(searchFlights(wide, q, TODAY, { now: earlyMorning }).hits).toEqual(matchFlights(wide, q, TODAY, false, earlyMorning))
             }
         })
     })
@@ -418,33 +474,34 @@ describe('issue #189 — contains widening, codeshare numbers, searchFlights', (
         const now = new Date('2026-09-05T22:00:00+08:00')
         const today = rows => searchFlights(rows, '23', TODAY, { now })
         const r = (code, number) => ({ ACode: code, FlightNo: String(number), AState: 'A', ODate: TODAY, OTime: '23:00:00' })
-        const empty = { hits: [], contains: [], flown: [] }
+        const empty = { hits: [], contains: [] }
 
         it('stays narrow when ANY store still has a direct match — the other store\u2019s contains rows stay out', () => {
-            const todaySearch = today([r('BR', 238)]) // 238 gone -> contains offered
-            expect(codes(todaySearch.contains)).toEqual([])
-            const withContains = today([...wide.filter(f => f.FlightNo !== '231'), r('CI', 123)])
-            const tomorrowNarrow = { hits: [r('BR', 238)], contains: [r('CI', 123)], flown: [] }
-            // tomorrowNarrow.has a direct match -> narrow everywhere
+            // An ARRIVED direct match counts (issue #195): it keeps the day narrow.
+            const todayArrived = today([{ ...r('BR', 238), OTime: '08:00:00' }])
+            expect(codes(todayArrived.hits)).toEqual(['BR238'])
+            expect(todayArrived.contains).toEqual([])
+            const withContains = today(wide.filter(f => f.ACode !== 'BR'))
+            const tomorrowNarrow = { hits: [r('BR', 238)], contains: [r('CI', 123)] }
             expect(codes(pickSearchHits([withContains, tomorrowNarrow]))).toEqual(['BR238'])
         })
 
-        it('widens every store only when none has a direct match left; today\u2019s block first', () => {
-            const todayWide = searchFlights(wide.filter(f => f.FlightNo !== '231'), '23', TODAY, { now })
-            const tomorrowWide = { hits: [], contains: [r('JX', 523)], flown: [] }
+        it('widens every store only when none has a direct match; today\u2019s block first', () => {
+            const todayWide = today(wide.filter(f => f.ACode !== 'BR'))
+            const tomorrowWide = { hits: [], contains: [r('JX', 523)] }
             expect(codes(pickSearchHits([todayWide, tomorrowWide]))).toEqual(['CI123', 'JX523', 'JX523'])
         })
 
         it('an unloaded store (empty result) never tips a query either way', () => {
-            expect(codes(pickSearchHits([empty, { hits: [r('BR', 238)], contains: [], flown: [] }]))).toEqual(['BR238'])
-            expect(codes(pickSearchHits([{ hits: [], contains: [r('CI', 123)], flown: [] }, empty]))).toEqual(['CI123'])
+            expect(codes(pickSearchHits([empty, { hits: [r('BR', 238)], contains: [] }]))).toEqual(['BR238'])
+            expect(codes(pickSearchHits([{ hits: [], contains: [r('CI', 123)] }, empty]))).toEqual(['CI123'])
             expect(pickSearchHits([empty, empty])).toEqual([])
         })
 
         it('narrow mode is exactly the pre-#189 interleave: today\u2019s matches, then tomorrow\u2019s', () => {
-            const todayNarrow = searchFlights(wide, '23', TODAY, { now }) // [BR231]
-            const tomorrowNarrow = searchFlights(wide.map(f => ({ ...f, ODate: '2026/09/06' })), '23', '2026/09/06', { cutoff: false })
-            expect(codes(pickSearchHits([todayNarrow, tomorrowNarrow]))).toEqual(['BR231', 'BR231', 'BR238'])
+            const todayNarrow = searchFlights(wide, '23', TODAY, { now }) // BR231 ahead, BR238 arrived
+            const tomorrowNarrow = searchFlights(wide.map(f => ({ ...f, ODate: '2026/09/06' })), '23', '2026/09/06', { now })
+            expect(codes(pickSearchHits([todayNarrow, tomorrowNarrow]))).toEqual(['BR231', 'BR238', 'BR231', 'BR238'])
         })
     })
 })
